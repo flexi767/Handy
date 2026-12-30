@@ -37,6 +37,7 @@ use transcribe_cpp::{Backend, RunExtension, RunOptions, Task, Transcript, Whispe
 
 mod chunked;
 mod job;
+pub(crate) mod keyboard;
 mod live;
 pub mod policy;
 
@@ -1111,15 +1112,26 @@ impl TranscriptionManager {
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
     /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        Ok(self.complete(Instant::now(), audio, None)?.text)
+        let settings = get_settings(&self.app_handle);
+        let id = self
+            .get_current_model()
+            .unwrap_or_else(|| settings.selected_model.clone());
+        let keys = keyboard::snapshot(&settings, self.model_manager.get_model_info(&id).as_ref());
+        Ok(self
+            .complete(Instant::now(), audio, None, keys.as_deref())?
+            .text)
     }
 
     /// Transcribe a finished recording: what its live decode produced, or a
     /// batch run of the whole recording when there is no live result.
-    pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
+    pub fn transcribe_recording(
+        &self,
+        samples: Vec<f32>,
+        keys: Option<&[String]>,
+    ) -> Result<Transcription> {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live)
+        self.complete(started, samples, live, keys)
     }
 
     /// The final text of one transcription, from its live result or else a
@@ -1129,6 +1141,7 @@ impl TranscriptionManager {
         started: Instant,
         audio: Vec<f32>,
         live: Option<RunOutcome>,
+        keys: Option<&[String]>,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1148,9 +1161,10 @@ impl TranscriptionManager {
             });
         }
 
-        let outcome = match live {
-            Some(outcome) => outcome,
-            None => self.decode_batch(audio.clone())?,
+        let outcome = match (keys, live) {
+            (Some(languages), _) => self.keyboard_batch(&audio, languages)?,
+            (None, Some(outcome)) => outcome,
+            (None, None) => self.decode_batch(audio.clone())?,
         };
         let settings = get_settings(&self.app_handle);
         let language = outcome
@@ -1164,12 +1178,20 @@ impl TranscriptionManager {
         let active_model = self
             .get_current_model()
             .unwrap_or_else(|| settings.selected_model.clone());
-        let final_result = self.maybe_recover_follow_keyboard_language(
-            final_result,
-            &audio,
-            &settings,
-            &active_model,
-        );
+        let final_result = if let Some(keys) = keys {
+            if keyboard::usable(&final_result, keys) {
+                final_result
+            } else {
+                String::new()
+            }
+        } else {
+            self.maybe_recover_follow_keyboard_language(
+                final_result,
+                &audio,
+                &settings,
+                &active_model,
+            )
+        };
 
         let translation_note = if settings.translate_to_english {
             " (translated)"

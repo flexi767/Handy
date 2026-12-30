@@ -1,8 +1,20 @@
 # Fork changes — flexi767/Handy
 
-A detailed record of everything changed in this fork on top of `cjpais/Handy`
-(`upstream/main`), in the order it happened. Net diff: **16 files, ~+1522 / −53**
-across 17 commits.
+## Current behavior for Canary in Follow Keyboard Language mode
+
+With translation off, Handy starts with the active layout and limits retries
+to enabled keyboard languages that are also selected as spoken languages and
+supported by the model. It checks the speech even if the first transcript
+looks fluent, since Canary can translate when given a mismatched language.
+
+For recordings up to three seconds, Handy tries every candidate. When the
+detector has weak evidence, it can compare the speech-only result with the
+untrimmed recording. The keyboard wins if the audio is inconclusive and
+the transcript passes validation. Longer clips stop at the first valid retry.
+If no transcript passes validation, Handy skips pasting. This path waits for
+the whole recording, so live previews are disabled.
+
+The sections below describe earlier versions of the fork.
 
 The overall goal: make **dictating in multiple languages** work well when the
 transcription language should follow the **active keyboard layout** — the
@@ -69,10 +81,10 @@ Three commits, and the single most instructive episode of the whole session.
 **Symptom:** the app aborted with `EXC_BREAKPOINT` on a `tokio-runtime-worker`
 thread the first time recovery ran.
 
-**Cause:** Carbon's input-source *enumeration* (`TISCreateInputSourceList`)
+**Cause:** Carbon's input-source _enumeration_ (`TISCreateInputSourceList`)
 asserts it is running on the main dispatch queue and kills the process otherwise.
 `transcribe()` runs on a `spawn_blocking` worker, so enumerating the enabled
-keyboards from there aborted. (At the time we believed the single *current-source*
+keyboards from there aborted. (At the time we believed the single _current-source_
 lookup used for routing was safe off the main thread — section 13 shows that was
 wrong on macOS 26+.)
 
@@ -82,7 +94,7 @@ wrong on macOS 26+.)
 - `a19d5fd` — a `pthread_main_np()` guard so the hop is skipped (and run inline)
   when already on the main thread, avoiding a deadlock on the headless CLI path.
 
-**The lesson (worth remembering):** the first two fixes *looked* correct but the
+**The lesson (worth remembering):** the first two fixes _looked_ correct but the
 app kept crashing identically. The real problem was a **stale incremental
 build** — the compiler was reusing an old object file, so none of the fixes were
 actually in the running binary. A `cargo clean` of our crate finally compiled
@@ -152,12 +164,12 @@ keyboard languages I am speaking", not "assume I am speaking the active layout".
 
 ## 7. Recovery retries on the loaded primary first
 
-> **Update (section 15):** the retry on the loaded model is now the *only* recovery
+> **Update (section 15):** the retry on the loaded model is now the _only_ recovery
 > path; there is no longer a different model to fall back to.
 
 **Commit:** `58650eb` `fix: retry on the loaded primary before falling back to another model`
 
-Recovery always loaded a *different* model, so with Whisper as primary it retried
+Recovery always loaded a _different_ model, so with Whisper as primary it retried
 on parakeet — whose Bulgarian is far weaker — and the forced attempts failed
 validation, keeping the wrong transcript. The same phrase transcribed correctly
 on Whisper seconds later, so the better model was there all along.
@@ -243,11 +255,11 @@ catalog's general accuracy score (parakeet 88 > Whisper 87) is English-weighted
 and misleading for lower-resource languages. Trade-off: Whisper Turbo is slower
 (speed 35 vs parakeet 79).
 
-| Model | Role | Params | Catalog acc | Speed | Langs |
-| --- | --- | --- | --- | --- | --- |
-| Whisper Large v3 Turbo | primary (now) | 809M | 87 | 35 | 100 |
-| Parakeet TDT 0.6B v3 | previous primary | 0.6B | 88 | 79 | 25 |
-| Nemotron Streaming 3.5 | recovery fallback | 0.6B | 82 | 84 | 28 |
+| Model                  | Role              | Params | Catalog acc | Speed | Langs |
+| ---------------------- | ----------------- | ------ | ----------- | ----- | ----- |
+| Whisper Large v3 Turbo | primary (now)     | 809M   | 87          | 35    | 100   |
+| Parakeet TDT 0.6B v3   | previous primary  | 0.6B   | 88          | 79    | 25    |
+| Nemotron Streaming 3.5 | recovery fallback | 0.6B   | 82          | 84    | 28    |
 
 Machine-local settings (in `settings_store.json`, not the repo):
 `selected_model` = Whisper Turbo, `selected_language` = `follow_keyboard`,
@@ -268,8 +280,8 @@ resolve to one document).
 
 ## 13. The crash saga, part two — `TISGetInputSourceProperty` also needs main
 
-The section-3 fix routed the *enumeration* to the main queue but left the
-*current-source* reads running wherever they were called, on the stated
+The section-3 fix routed the _enumeration_ to the main queue but left the
+_current-source_ reads running wherever they were called, on the stated
 assumption that reading a property off the current input source is safe off the
 main thread. On **macOS 26+ that assumption is false**, and it surfaced as a
 fresh-boot `EXC_BREAKPOINT` on a worker thread from the overlay-show path
@@ -278,7 +290,7 @@ fresh-boot `EXC_BREAKPOINT` on a worker thread from the overlay-show path
 **Cause:** `TISGetInputSourceProperty` validates the source ref via
 `isValidateInputSourceRef` → `islGetInputSourceListWithAdditions`, which calls
 `dispatch_assert_queue(main)` and aborts off the main queue — even when the
-property belongs to the *current* source, not an enumeration. It is
+property belongs to the _current_ source, not an enumeration. It is
 **timing-dependent**: the assert only fires while the input-source list cache is
 cold (just after login), so an off-main read runs fine for a whole session and
 then crashes on the next boot. That is exactly how it presented — the crashes
@@ -291,7 +303,7 @@ enumeration. `active_language_code`, `enabled_keyboard_languages`, and the
 recovery entry point all now funnel through the main queue.
 
 **The lesson:** "reads the current source, doesn't enumerate" was not a safe
-proxy for "doesn't touch the input-source list". On modern macOS, treat *all*
+proxy for "doesn't touch the input-source list". On modern macOS, treat _all_
 Text Input Source calls as main-queue-only.
 
 ---
@@ -309,11 +321,11 @@ forced onto Bulgarian audio and Whisper produced German-looking text.
 script of the transcript the model actually produced (`dominant_script`, a plain
 Unicode-range count, no dependency) and puts the keyboards that share it first:
 
-| Transcript | Keyboards | Order tried |
-|---|---|---|
-| Cyrillic (Russian guess) | de, bg, en | **bg**, de, en |
-| Latin | de, bg, en | de, bg, en |
-| Cyrillic, no Cyrillic keyboard | de, fr | de, fr |
+| Transcript                     | Keyboards  | Order tried    |
+| ------------------------------ | ---------- | -------------- |
+| Cyrillic (Russian guess)       | de, bg, en | **bg**, de, en |
+| Latin                          | de, bg, en | de, bg, en     |
+| Cyrillic, no Cyrillic keyboard | de, fr     | de, fr         |
 
 Within each group the keyboard order is kept, English is still always last
 (section 8), and with no letters or no matching keyboard nothing moves. It is a
@@ -335,7 +347,7 @@ driver fault or `GGML_ASSERT` abort kills only the worker. The supervisor holds
 What that changed here:
 
 - **Recovery runs on the loaded model through `engine.transcribe`**
-  (`retry_loaded_with_forced_language`). The fork used to load a *second* model
+  (`retry_loaded_with_forced_language`). The fork used to load a _second_ model
   (Nemotron) alongside the primary for models that cannot be forced to a
   language. That cannot work with one model per worker, so the **second-model
   fallback, its selection helper and its tests were removed**. A model that cannot
@@ -387,7 +399,7 @@ What that changed here:
   the mic staying active). Whisper also mishears or hallucinates on very short
   clips regardless of language.
 - **Wrong-language output that mimics an enabled keyboard** — recovery only fires
-  when the output lands *outside* all enabled keyboards, so Bulgarian misheard as
+  when the output lands _outside_ all enabled keyboards, so Bulgarian misheard as
   English slips through.
 - **Bulgarian vs Russian** — Apple's detector can confuse the two (both Cyrillic);
   a correct Bulgarian retry could in principle be rejected as Russian.

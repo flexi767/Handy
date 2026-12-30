@@ -6,7 +6,7 @@ use crate::managers::audio::{recording_notice_code, AudioRecordingManager};
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::policy::{live_decode, LiveDecode, ModelTraits};
-use crate::managers::transcription::StreamWorkKind;
+use crate::managers::transcription::{keyboard, StreamWorkKind};
 use crate::managers::transcription::{Transcription, TranscriptionManager};
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
@@ -133,6 +133,7 @@ pub trait ShortcutAction: Send + Sync {
 
 // Transcribe Action
 struct TranscribeAction {
+    keyboard_languages: std::sync::Mutex<Option<Vec<String>>>,
     post_process: bool,
 }
 
@@ -591,7 +592,13 @@ impl ShortcutAction for TranscribeAction {
             streaming: model_supports_streaming,
             long_form: false,
         };
-        if live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None {
+        // The layout and the speech check must cover the same complete clip.
+        let keys = keyboard::snapshot(&settings, selected_model_info.as_ref());
+        let batch_only = keys.is_some();
+        *self.keyboard_languages.lock().unwrap() = keys;
+        if !batch_only
+            && live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None
+        {
             tm.start_stream();
         }
         let plan_elapsed = plan_started.elapsed();
@@ -737,6 +744,7 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
+        let keys = self.keyboard_languages.lock().unwrap().take();
         let cancel_generation = rm.cancel_generation();
 
         tauri::async_runtime::spawn(async move {
@@ -787,7 +795,7 @@ impl ShortcutAction for TranscribeAction {
                     // otherwise a batch run of the samples. A cancel is surfaced
                     // as an error, so it never starts a batch run.
                     let transcription_time = Instant::now();
-                    let transcription_result = tm.transcribe_recording(samples);
+                    let transcription_result = tm.transcribe_recording(samples, keys.as_deref());
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
@@ -838,8 +846,12 @@ impl ShortcutAction for TranscribeAction {
                                     show_processing_overlay(&ah);
                                 }
                             }
-                            let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &transcription, post_process),
+                            let Some(mut processed) = complete_unless_cancelled(
+                                process_transcription_output(
+                                    &ah,
+                                    &transcription,
+                                    post_process && !transcription.is_empty(),
+                                ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await
@@ -857,6 +869,23 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
+                            // A cleanup model can translate even when the ASR did not.
+                            if let Some(allowed) = &keys {
+                                let changed_language = processed.post_processed_text.is_some()
+                                    && language.as_ref().and_then(|d| d.language.as_ref()).is_some_and(|lang| {
+                                        crate::language_validator::transcript_conflicts_with_candidates(
+                                            &processed.final_text, std::slice::from_ref(lang),
+                                        )
+                                    });
+                                if changed_language
+                                    || !keyboard::usable(&processed.final_text, allowed)
+                                {
+                                    processed.final_text = transcription.clone();
+                                    processed.post_processed_text = None;
+                                    processed.post_process_prompt = None;
+                                }
+                            }
+                            let before_hook = keys.as_ref().map(|_| processed.final_text.clone());
                             // Save to history if WAV was saved
                             if wav_saved {
                                 if let Err(err) = hm.save_entry(
@@ -885,6 +914,15 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             };
 
+                            let final_text = match (&keys, before_hook) {
+                                (Some(allowed), Some(original))
+                                    if !final_text.is_empty()
+                                        && !keyboard::usable(&final_text, allowed) =>
+                                {
+                                    original
+                                }
+                                _ => final_text,
+                            };
                             if final_text.is_empty() {
                                 finish_without_text(&ah, input_silent, sample_count, stop_time);
                             } else {
@@ -1092,12 +1130,16 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     map.insert(
         "transcribe".to_string(),
         Arc::new(TranscribeAction {
+            keyboard_languages: Default::default(),
             post_process: false,
         }) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "transcribe_with_post_process".to_string(),
-        Arc::new(TranscribeAction { post_process: true }) as Arc<dyn ShortcutAction>,
+        Arc::new(TranscribeAction {
+            keyboard_languages: Default::default(),
+            post_process: true,
+        }) as Arc<dyn ShortcutAction>,
     );
     map.insert(
         "cancel".to_string(),
