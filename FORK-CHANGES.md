@@ -9,8 +9,23 @@ looks fluent, since Canary can translate when given a mismatched language.
 
 For recordings up to three seconds, Handy tries every candidate. When the
 detector has weak evidence, it can compare the speech-only result with the
-untrimmed recording. The keyboard wins if the audio is inconclusive and
-the transcript passes validation. Longer clips stop at the first valid retry.
+untrimmed recording. For sentences over three and up to 30 seconds, weak
+speech detection triggers a second check of the full recording. When a
+sentence outlasts the detection window (five seconds by default), Handy
+also checks the final window before accepting the keyboard language. The
+ending must independently support that language. A weak or conflicting
+ending triggers a comparison of the alternatives, never an automatic switch
+based on the ending alone. Strong evidence requires an 80% probability among
+the candidates and at least 5% of the detector's total probability assigned
+to those languages. If the audio is inconclusive on a clip up to 30 seconds
+and valid transcripts disagree, the dictation overlay offers their text and
+language before pasting. On macOS, press 1, 2 or 3 for the corresponding visible row
+or Return for the first row. The numeric keypad works too. These keys are
+registered only while the choices are on screen. With a clipboard shortcut,
+selecting a row also leaves the result on the clipboard so a slow destination
+can read it. Automatic dictation keeps the configured clipboard policy.
+Escape, cancel or 30 seconds with no choice skips the paste. Files and history
+retries stay automatic. Clips over 30 seconds retain the original retry policy.
 If no transcript passes validation, Handy skips pasting. This path waits for
 the whole recording, so live previews are disabled.
 

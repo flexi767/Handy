@@ -25,8 +25,11 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Listener, Manager};
 use tauri_specta::Event;
+
+#[cfg(target_os = "macos")]
+mod choice_keys;
 
 /// How a dictation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -202,6 +205,66 @@ where
             return Some(result);
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ChoiceInput {
+    Row(usize),
+    Visible(bool),
+}
+
+// Only accept an index into this recording's own validated candidates.
+// Never paste a default on dismissal, a stale response or a lost overlay.
+async fn choose_transcript(
+    app: &AppHandle,
+    choices: Vec<keyboard::Choice>,
+    cancelled: impl Fn() -> bool,
+) -> Option<keyboard::Choice> {
+    let reply = format!(
+        "language-choice-{}",
+        RECORDING_SESSION.load(Ordering::SeqCst)
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let overlay_tx = tx.clone();
+    let listener = app.listen(reply.clone(), move |event| {
+        if let Ok(input) = serde_json::from_str::<ChoiceInput>(event.payload()) {
+            let _ = overlay_tx.try_send(input);
+        }
+    });
+    let selected = if utils::show_language_choice(app, reply.clone(), choices.clone()).is_ok() {
+        shortcut::register_cancel_shortcut(app);
+        let selection = async {
+            // The overlay is nonactivating. Arm bare keys only after its rows
+            // have rendered, and drop them on every exit, including timeout.
+            #[cfg(target_os = "macos")]
+            let mut keys = None;
+            while let Some(input) = rx.recv().await {
+                match input {
+                    ChoiceInput::Row(index) => return Some(index),
+                    ChoiceInput::Visible(false) => break,
+                    ChoiceInput::Visible(true) => {
+                        #[cfg(target_os = "macos")]
+                        keys.get_or_insert_with(|| {
+                            choice_keys::ChoiceKeys::register(app, &reply, choices.len(), &tx)
+                        });
+                    }
+                }
+            }
+            None
+        };
+        let result = complete_unless_cancelled(
+            tokio::time::timeout(Duration::from_secs(30), selection),
+            cancelled,
+        )
+        .await;
+        shortcut::unregister_cancel_shortcut(app);
+        result.and_then(Result::ok).flatten()
+    } else {
+        None
+    };
+    app.unlisten(listener);
+    choices.into_iter().nth(selected?)
 }
 
 fn should_use_streaming_overlay(style: OverlayStyle, is_streaming: bool) -> bool {
@@ -795,7 +858,9 @@ impl ShortcutAction for TranscribeAction {
                     // otherwise a batch run of the samples. A cancel is surfaced
                     // as an error, so it never starts a batch run.
                     let transcription_time = Instant::now();
-                    let transcription_result = tm.transcribe_recording(samples, keys.as_deref());
+                    let mut choices = Vec::new();
+                    let transcription_result =
+                        tm.transcribe_recording(samples, keys.as_deref(), &mut choices);
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
@@ -830,9 +895,39 @@ impl ShortcutAction for TranscribeAction {
 
                     match transcription_result {
                         Ok(Transcription {
-                            text: transcription,
-                            language,
+                            text: mut transcription,
+                            mut language,
                         }) => {
+                            let picked = choices.len() > 1;
+                            if picked {
+                                let selected = choose_transcript(&ah, choices, || {
+                                    rm.was_cancelled_since(cancel_generation)
+                                })
+                                .await;
+                                let Some(choice) = selected else {
+                                    if wav_saved && !rm.was_cancelled_since(cancel_generation) {
+                                        if let Err(e) = hm.save_entry(
+                                            file_name,
+                                            String::new(),
+                                            post_process,
+                                            None,
+                                            None,
+                                            None,
+                                        ) {
+                                            warn!("Could not save undecided recording: {e}");
+                                        }
+                                    }
+                                    utils::hide_recording_overlay(&ah);
+                                    set_tray_state(&ah, TrayIconState::Idle);
+                                    return;
+                                };
+                                transcription = choice.text;
+                                language = Some(crate::language_detection::LanguageDecision {
+                                    language: Some(choice.code),
+                                    source: crate::language_detection::LanguageSource::Selected,
+                                });
+                                show_transcribing_overlay(&ah);
+                            }
                             debug!(
                                 "Transcription completed in {:?}: '{}'",
                                 transcription_time.elapsed(),
@@ -951,8 +1046,9 @@ impl ShortcutAction for TranscribeAction {
                                         // UI while this paste ran.
                                         let owns_ui =
                                             || RECORDING_SESSION.load(Ordering::SeqCst) == session;
+                                        let app = ah_clone.clone();
                                         let (outcome, notice) =
-                                            match utils::paste(final_text, ah_clone.clone()) {
+                                            match utils::paste(final_text, app, picked) {
                                                 Ok(utils::PasteOutcome::Pasted) => {
                                                     debug!(
                                                         "Text pasted successfully in {:?}",

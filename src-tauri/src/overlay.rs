@@ -78,7 +78,9 @@ fn notice_state(session_is_live: bool) -> &'static str {
 
 /// Overlay window size (logical) for a given UI state.
 fn overlay_dimensions(state: &str) -> (f64, f64) {
-    if is_live_state(state) {
+    if state == "language_choice" {
+        (480.0, 228.0)
+    } else if is_live_state(state) {
         (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
     } else {
         (OVERLAY_WIDTH, OVERLAY_HEIGHT)
@@ -530,6 +532,29 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 struct OverlayShowEvent {
     state: String,
     language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choice: Option<LanguageChoice>,
+}
+
+#[derive(Clone, Serialize)]
+struct LanguageChoice {
+    reply: String,
+    options: Vec<crate::managers::transcription::keyboard::Choice>,
+}
+
+pub(crate) fn show_language_choice(
+    app: &AppHandle,
+    reply: String,
+    options: Vec<crate::managers::transcription::keyboard::Choice>,
+) -> tauri::Result<()> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        show_overlay_state_on_main(
+            &handle,
+            "language_choice",
+            Some(LanguageChoice { reply, options }),
+        );
+    })
 }
 
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
@@ -553,10 +578,11 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // inline when already on the main thread, so this never deadlocks.
     let handle = app_handle.clone();
     let state = state.to_string();
-    let _ = app_handle.run_on_main_thread(move || show_overlay_state_on_main(&handle, &state));
+    let _ =
+        app_handle.run_on_main_thread(move || show_overlay_state_on_main(&handle, &state, None));
 }
 
-fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
+fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, choice: Option<LanguageChoice>) {
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -644,11 +670,13 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
         // safe to call from this (possibly non-main) thread — the underlying
         // TISGetInputSourceProperty aborts the process off the main queue on
         // macOS 26+.
-        let _ = overlay_window.emit(
+        let _ = app_handle.emit_to(
+            "recording_overlay",
             "show-overlay",
             OverlayShowEvent {
                 state: state.to_string(),
                 language: crate::keyboard_language::active_language_code(),
+                choice,
             },
         );
     }
@@ -707,7 +735,7 @@ pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
     // On the main thread for the same reason as show_overlay_state.
     let _ = app_handle.run_on_main_thread(move || {
         let _ = handle.emit_to("recording_overlay", "overlay-notice", notice);
-        show_overlay_state_on_main(&handle, state);
+        show_overlay_state_on_main(&handle, state, None);
 
         let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
@@ -884,6 +912,13 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_choice_has_room_for_three_two_line_options() {
+        let (width, height) = overlay_dimensions("language_choice");
+        assert!(width >= 472.0 && height >= 224.0);
+        assert!(overlay_dimensions("transcribing").1 < height);
+    }
 
     #[test]
     fn a_notice_keeps_the_size_of_its_session() {

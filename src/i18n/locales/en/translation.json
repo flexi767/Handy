@@ -983,6 +983,7 @@
     }
   },
   "overlay": {
+    "chooseTranscript": "Which transcript should I paste?",
     "transcribing": "Transcribing...",
     "processing": "Processing...",
     "loadingModel": "Loading model..."

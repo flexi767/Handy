@@ -1118,7 +1118,13 @@ impl TranscriptionManager {
             .unwrap_or_else(|| settings.selected_model.clone());
         let keys = keyboard::snapshot(&settings, self.model_manager.get_model_info(&id).as_ref());
         Ok(self
-            .complete(Instant::now(), audio, None, keys.as_deref())?
+            .complete(
+                Instant::now(),
+                audio,
+                None,
+                keys.as_deref(),
+                &mut Vec::new(),
+            )?
             .text)
     }
 
@@ -1128,10 +1134,11 @@ impl TranscriptionManager {
         &self,
         samples: Vec<f32>,
         keys: Option<&[String]>,
+        choices: &mut Vec<keyboard::Choice>,
     ) -> Result<Transcription> {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live, keys)
+        self.complete(started, samples, live, keys, choices)
     }
 
     /// The final text of one transcription, from its live result or else a
@@ -1142,6 +1149,7 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         live: Option<RunOutcome>,
         keys: Option<&[String]>,
+        choices: &mut Vec<keyboard::Choice>,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1162,7 +1170,7 @@ impl TranscriptionManager {
         }
 
         let outcome = match (keys, live) {
-            (Some(languages), _) => self.keyboard_batch(&audio, languages)?,
+            (Some(languages), _) => self.keyboard_batch(&audio, languages, choices)?,
             (None, Some(outcome)) => outcome,
             (None, None) => self.decode_batch(audio.clone())?,
         };
@@ -1438,6 +1446,7 @@ pub struct Transcription {
 
 /// What one transcription decoded (live or in batch), with how its runs were
 /// set up, which post-processing needs to know.
+#[derive(Clone)]
 struct RunOutcome {
     setup: RunSetup,
     text: String,
@@ -1467,6 +1476,7 @@ fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> String {
 
 /// How every run of one transcription (each chunk, or a whole clip) is
 /// configured on the loaded model, and what post-processing needs to know.
+#[derive(Clone)]
 struct RunSetup {
     run_options: RunOptions,
     /// The language every run uses, and how it was chosen.

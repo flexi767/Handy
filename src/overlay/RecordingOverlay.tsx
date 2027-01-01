@@ -1,4 +1,4 @@
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
@@ -12,11 +12,18 @@ import type {
 } from "@/bindings";
 import { NoticeBadgeIcon } from "@/components/icons/NoticeBadgeIcon";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
+import { languageName } from "@/lib/constants/languages";
 import { noticeDisplay } from "@/lib/notices";
 import type { ModelStateEvent } from "@/lib/types/events";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 
+type LanguageChoice = {
+  reply: string;
+  options: { code: string; text: string }[];
+};
+
 type OverlayState =
+  | "language_choice"
   | "recording"
   | "streaming"
   | "transcribing"
@@ -45,6 +52,9 @@ const NOTICE_PILL_CHROME = 49;
 
 const RecordingOverlay: React.FC = () => {
   const { t } = useTranslation();
+  const [choice, setChoice] = useState<LanguageChoice | null>(null);
+  const [choiceKeys, setChoiceKeys] = useState<string[][]>([]);
+  const showGeneration = useRef(0);
   const [isVisible, setIsVisible] = useState(false);
   const [state, setState] = useState<OverlayState>("recording");
   // Active keyboard language (two-letter code) shown in front of the waveform.
@@ -95,6 +105,26 @@ const RecordingOverlay: React.FC = () => {
   const direction = getLanguageDirection(i18n.language);
 
   useEffect(() => {
+    if (!choice || state !== "language_choice" || !isVisible) return;
+    let active = true;
+    let armed = false;
+    const keys = listen<string[][]>(`${choice.reply}-keys`, (event) => {
+      if (active) setChoiceKeys(event.payload);
+    });
+    void keys.then(() => {
+      if (!active) return;
+      armed = true;
+      void emit(choice.reply, true);
+    });
+    return () => {
+      active = false;
+      if (armed) void emit(choice.reply, false);
+      void keys.then((unlisten) => unlisten());
+      setChoiceKeys([]);
+    };
+  }, [choice, state, isVisible]);
+
+  useEffect(() => {
     const setupEventListeners = async () => {
       const unlistenNotice = await listen<Notice>("overlay-notice", (event) => {
         clearTimeout(fadeTimerRef.current);
@@ -102,10 +132,15 @@ const RecordingOverlay: React.FC = () => {
       });
 
       const unlistenShow = await listen("show-overlay", async (event) => {
-        // Payload is `{ state, language }`; tolerate an older bare-string
+        const generation = ++showGeneration.current;
+        // Tolerate an older bare-string
         // payload during a hot reload.
         const payload = event.payload as
-          | { state: OverlayState; language: string | null }
+          | {
+              state: OverlayState;
+              language: string | null;
+              choice?: LanguageChoice;
+            }
           | OverlayState;
         const overlayState =
           typeof payload === "string" ? payload : payload.state;
@@ -137,6 +172,10 @@ const RecordingOverlay: React.FC = () => {
         } catch {
           // Keep the previous/default placement if settings can't be read.
         }
+        if (generation !== showGeneration.current) return;
+        setChoice(
+          typeof payload === "string" ? null : (payload.choice ?? null),
+        );
         setState(overlayState);
         if (overlayState === "streaming") {
           setPhase("listening");
@@ -149,6 +188,8 @@ const RecordingOverlay: React.FC = () => {
       });
 
       const unlistenHide = await listen("hide-overlay", () => {
+        ++showGeneration.current;
+        setChoice(null);
         setIsVisible(false);
         setCaptureReady(false);
         // A notice keeps rendering while it fades. Dropping the transcript here
@@ -366,6 +407,37 @@ const RecordingOverlay: React.FC = () => {
   const dismissNotice = shownNotice
     ? () => commands.dismissOverlayNotice()
     : undefined;
+
+  if (state === "language_choice" && choice) {
+    return (
+      <div className={`ov-stage ${position}`}>
+        <section className="language-choice">
+          <header>
+            <strong>{t("overlay.chooseTranscript")}</strong>
+            {cancelBtn}
+          </header>
+          {choice.options.map(({ code, text }, index) => (
+            <button
+              type="button"
+              className="transcript-option"
+              key={code}
+              onClick={() => void emit(choice.reply, index)}
+            >
+              <span className="transcript-keys" dir="ltr">
+                {choiceKeys[index]?.map((key) => (
+                  <kbd key={key}>{key}</kbd>
+                ))}
+              </span>
+              <b>{languageName(code, i18n.language)}</b>
+              <span dir="auto" title={text}>
+                {text}
+              </span>
+            </button>
+          ))}
+        </section>
+      </div>
+    );
+  }
 
   // ---- Live overlay: a pill that sculpts open into a panel ----
   const liveNotice = state === "live_notice" ? shownNotice : null;

@@ -60,30 +60,58 @@ fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), Str
         .map_err(|e| format!("Failed to write to clipboard: {}", e))
 }
 
+// A clicked language option is an explicit copy and paste. Apply this to
+// this operation alone, without changing ordinary dictation preferences.
+fn clipboard_policy(configured: ClipboardHandling, explicit_choice: bool) -> ClipboardHandling {
+    if explicit_choice {
+        ClipboardHandling::CopyToClipboard
+    } else {
+        configured
+    }
+}
+
+fn verify_clipboard(text: &str, observed: Option<&str>) -> Result<(), String> {
+    if observed == Some(text) {
+        Ok(())
+    } else {
+        Err("Clipboard changed before paste; skipped sending the shortcut".into())
+    }
+}
+
 fn finish_clipboard_paste(
     paste_result: Result<(), String>,
     paste_delay_after_ms: u64,
+    handling: ClipboardHandling,
     restore_clipboard: impl FnOnce(),
 ) -> Result<(), String> {
     std::thread::sleep(Duration::from_millis(paste_delay_after_ms));
-    restore_clipboard();
+    if handling == ClipboardHandling::DontModify {
+        restore_clipboard();
+    }
     paste_result
 }
 
-/// Pastes text using the clipboard: saves current content, writes text, sends paste keystroke, restores clipboard.
+/// Leave copied text available for delayed readers. Restoring even briefly
+/// before copying it back can paste the old clipboard into a busy app.
 fn paste_via_clipboard(
     text: &str,
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
     paste_delay_ms: u64,
     paste_delay_after_ms: u64,
+    handling: ClipboardHandling,
 ) -> Result<(), String> {
     let clipboard = app_handle.clipboard();
-    let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
+    let restore = handling == ClipboardHandling::DontModify;
+    let saved_text = if restore {
+        clipboard.read_text().ok().filter(|t| !t.is_empty())
+    } else {
+        None
+    };
     // Only probe for an image when there is no text to restore. Text is by far the
     // common case, and reading an image decodes the full bitmap, so this keeps the
     // text path exactly as cheap as it was before.
-    let saved_image = if saved_text.is_none() {
+    let saved_image = if restore && saved_text.is_none() {
         clipboard.read_image().ok().map(|image| image.to_owned())
     } else {
         None
@@ -120,6 +148,9 @@ fn paste_via_clipboard(
     // Capture key injection errors so the original clipboard is restored before
     // propagating them to the caller.
     let paste_result = (|| -> Result<(), String> {
+        if !restore {
+            verify_clipboard(text, clipboard.read_text().ok().as_deref())?;
+        }
         // Send paste key combo
         #[cfg(target_os = "linux")]
         let key_combo_sent = try_send_key_combo_linux(paste_method);
@@ -143,7 +174,7 @@ fn paste_via_clipboard(
         Ok(())
     })();
 
-    finish_clipboard_paste(paste_result, paste_delay_after_ms, || {
+    let result = finish_clipboard_paste(paste_result, paste_delay_after_ms, handling, || {
         // Restore original clipboard content even when key injection failed.
         // Text takes priority so this path stays identical to the previous behavior;
         // an image is only restored when the clipboard held no text at all, which is
@@ -157,11 +188,12 @@ fn paste_via_clipboard(
             // Nothing was there to begin with — don't leave the transcription behind.
             let _ = clipboard.clear();
         }
-        #[cfg(target_os = "linux")]
-        if let Some(saved) = saved_primary {
-            crate::primary_selection::restore(saved);
-        }
-    })
+    });
+    #[cfg(target_os = "linux")]
+    if let Some(saved) = saved_primary {
+        crate::primary_selection::restore(saved);
+    }
+    result
 }
 
 /// Sends the paste key combination with the first Linux-native tool that works.
@@ -899,9 +931,20 @@ fn sends_keys(paste_method: PasteMethod) -> bool {
 
 /// Pastes `text` into the focused app. Call from a worker thread, never the main
 /// thread: it sleeps between steps (input injection hops via `with_enigo`).
-pub fn paste(text: String, app_handle: AppHandle) -> Result<PasteOutcome, String> {
+pub fn paste(
+    text: String,
+    app_handle: AppHandle,
+    explicit_choice: bool,
+) -> Result<PasteOutcome, String> {
     let _paste = PASTE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let settings = get_settings(&app_handle);
+    let mut settings = get_settings(&app_handle);
+    if matches!(
+        settings.paste_method,
+        PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert
+    ) {
+        settings.clipboard_handling =
+            clipboard_policy(settings.clipboard_handling, explicit_choice);
+    }
 
     // Windows drops the keystrokes Handy sends to an elevated window and may
     // not say so, so ask before pasting instead of trusting the result. The
@@ -991,6 +1034,7 @@ fn paste_as_configured(
                 &paste_method,
                 paste_delay_ms,
                 paste_delay_after_ms,
+                settings.clipboard_handling,
             )?
         }
         PasteMethod::ExternalScript => {
@@ -1013,8 +1057,14 @@ fn paste_as_configured(
         }
     }
 
-    // After pasting, optionally copy to clipboard based on settings
-    if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+    // Clipboard shortcuts already left the text in place. A second write
+    // would overwrite anything the user copied while the paste was pending.
+    if settings.clipboard_handling == ClipboardHandling::CopyToClipboard
+        && matches!(
+            paste_method,
+            PasteMethod::None | PasteMethod::Direct | PasteMethod::ExternalScript
+        )
+    {
         write_text_to_clipboard(&app_handle, &text)?;
     }
 
@@ -1141,11 +1191,64 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
     }
 
     #[test]
+    fn stale_or_unreadable_selection_must_not_send_paste() {
+        assert!(verify_clipboard("Сега работи.", Some("previous text")).is_err());
+        assert!(verify_clipboard("Сега работи.", None).is_err());
+    }
+
+    #[test]
+    fn automatic_dictation_keeps_the_configured_clipboard_policy() {
+        for setting in [
+            ClipboardHandling::DontModify,
+            ClipboardHandling::CopyToClipboard,
+        ] {
+            assert_eq!(clipboard_policy(setting, false), setting);
+        }
+        let restored = Cell::new(false);
+        finish_clipboard_paste(Ok(()), 0, ClipboardHandling::DontModify, || {
+            restored.set(true)
+        })
+        .unwrap();
+        assert!(restored.get());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delayed_reader_gets_selected_text_after_the_paste_thread_finishes() {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use objc2_foundation::NSString;
+
+        // Never touch the user's general pasteboard in a test.
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        // SAFETY: NSPasteboardTypeString is a read-only framework static.
+        let kind = unsafe { NSPasteboardTypeString };
+        let write = |text: &str| {
+            board.clearContents();
+            assert!(board.setString_forType(&NSString::from_str(text), kind));
+        };
+        let read = || board.stringForType(kind).unwrap().to_string();
+        write("old clipboard");
+        let previous = read();
+        let choice = "Как работи?";
+        write(choice);
+        let handling = clipboard_policy(ClipboardHandling::DontModify, true);
+        verify_clipboard(choice, Some(&read())).unwrap();
+        finish_clipboard_paste(Ok(()), 0, handling, || write(&previous)).unwrap();
+        assert_eq!(read(), choice);
+        board.clearContents();
+    }
+
+    #[test]
     fn clipboard_is_restored_before_key_injection_error_is_returned() {
         let restored = Cell::new(false);
-        let result = finish_clipboard_paste(Err("input failed".into()), 0, || {
-            restored.set(true);
-        });
+        let result = finish_clipboard_paste(
+            Err("input failed".into()),
+            0,
+            ClipboardHandling::DontModify,
+            || {
+                restored.set(true);
+            },
+        );
 
         assert_eq!(result.unwrap_err(), "input failed");
         assert!(restored.get());

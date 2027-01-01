@@ -983,6 +983,7 @@
     }
   },
   "overlay": {
+    "chooseTranscript": "Welchen Text soll ich einfügen?",
     "transcribing": "Transkribiere...",
     "processing": "Verarbeite...",
     "loadingModel": "Modell wird geladen..."
