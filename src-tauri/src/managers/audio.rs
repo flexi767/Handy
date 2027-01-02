@@ -1,5 +1,5 @@
 use crate::audio_toolkit::{
-    audio::{AudioFrameCallback, LevelCallback},
+    audio::{new_capture_visualizer, AudioFrameCallback, AudioVisualiser, LevelCallback},
     vad::{
         frames_for_duration_ms, EarshotVad, SmoothedVad, VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS,
         VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
@@ -579,6 +579,9 @@ pub struct AudioRecordingManager {
 
     recorder: Arc<Mutex<Option<OpenMicrophone>>>,
     vad: Arc<Mutex<VadSlot>>,
+    /// Reusable waveform visualizer: keeps its FFT plan and calibrated noise
+    /// floor across recordings on the same microphone.
+    visualizer: Arc<Mutex<Option<AudioVisualiser>>>,
     /// Zero-based input channel to record, or `None` to average them all.
     /// Held here rather than read from settings, which are persisted only
     /// after a channel change reopens successfully.
@@ -644,6 +647,7 @@ impl AudioRecordingManager {
 
             recorder: Arc::new(Mutex::new(None)),
             vad: Arc::new(Mutex::new(VadSlot::Unloaded)),
+            visualizer: Arc::new(Mutex::new(Some(new_capture_visualizer()))),
             selected_channel: Arc::new(Mutex::new(settings.selected_channel)),
             airpods_mode: Arc::new(AtomicBool::new(settings.airpods_mode)),
             on_levels,
@@ -855,6 +859,24 @@ impl AudioRecordingManager {
 
     fn return_vad(&self, vad: CaptureVad) {
         *self.vad.lock().unwrap() = VadSlot::Idle(vad);
+    }
+
+    fn take_visualizer(&self) -> AudioVisualiser {
+        self.visualizer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(new_capture_visualizer)
+    }
+
+    fn return_visualizer(&self, visualizer: AudioVisualiser) {
+        *self.visualizer.lock().unwrap() = Some(visualizer);
+    }
+
+    fn reset_visualizer_floor(&self) {
+        if let Some(vis) = self.visualizer.lock().unwrap().as_mut() {
+            vis.reset();
+        }
     }
 
     /* ---------- microphone life-cycle -------------------------------------- */
@@ -1079,6 +1101,7 @@ impl AudioRecordingManager {
                 }
                 let captured = stopped.sink.finish();
                 self.return_vad(captured.vad);
+                self.return_visualizer(captured.visualizer);
                 self.last_input_silent
                     .store(captured.input_silent, Ordering::Release);
                 captured.samples
@@ -1166,6 +1189,7 @@ impl AudioRecordingManager {
             let (ready_tx, receiver) = mpsc::channel();
             let sink = CaptureSink::new(
                 self.lend_vad()?,
+                self.take_visualizer(),
                 vad_policy,
                 Arc::clone(&self.on_levels),
                 Arc::clone(&self.on_audio),
@@ -1174,7 +1198,9 @@ impl AudioRecordingManager {
 
             let recorder = self.recorder.lock().unwrap();
             let Some(microphone) = recorder.as_ref() else {
-                self.return_vad(sink.into_vad());
+                let (vad, visualizer) = sink.into_parts();
+                self.return_vad(vad);
+                self.return_visualizer(visualizer);
                 return Err(anyhow::anyhow!("Recorder not available"));
             };
             match microphone.recorder.start(sink) {
@@ -1194,7 +1220,9 @@ impl AudioRecordingManager {
                     });
                 }
                 Err(StartError { error, sink }) => {
-                    self.return_vad(sink.into_vad());
+                    let (vad, visualizer) = sink.into_parts();
+                    self.return_vad(vad);
+                    self.return_visualizer(visualizer);
                     if reopened || error.kind() == ErrorKind::AlreadyRecording {
                         return Err(anyhow::Error::new(error).context("Failed to start recorder"));
                     }
@@ -1251,8 +1279,10 @@ impl AudioRecordingManager {
     }
 
     pub fn update_selected_device(&self) -> Result<(), anyhow::Error> {
-        // Device settings changed; re-enumerate the device and restart capture.
+        // Device settings changed; re-enumerate the device, clear the old mic's
+        // noise floor, and restart capture.
         self.invalidate_device_cache();
+        self.reset_visualizer_floor();
         let was_open = *self.is_open.lock().unwrap();
         if was_open {
             self.close_generation.fetch_add(1, Ordering::SeqCst);
@@ -1285,6 +1315,7 @@ impl AudioRecordingManager {
             &mut *self.selected_channel.lock().unwrap(),
             selected_channel,
         );
+        self.reset_visualizer_floor();
         if was_open {
             if let Err(error) = self.start_microphone_stream() {
                 *self.selected_channel.lock().unwrap() = previous_channel;

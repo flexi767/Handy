@@ -162,6 +162,12 @@ impl AudioVisualiser {
         Some(buckets)
     }
 
+    /// Drop any leftover partial-window samples between recordings while
+    /// preserving the calibrated per-band noise floor for the current mic.
+    pub fn clear_buffer(&mut self) {
+        self.buffer.clear();
+    }
+
     pub fn reset(&mut self) {
         self.buffer.clear();
         // Reset noise floor to initial values
@@ -241,5 +247,28 @@ mod tests {
             loud_peak > quiet_peak,
             "louder input did not read higher: loud={loud_peak} quiet={quiet_peak}"
         );
+    }
+
+    #[test]
+    fn clear_buffer_preserves_calibrated_noise_floor() {
+        let mut vis = AudioVisualiser::new(48_000, 2_048, 16, 400.0, 4_000.0);
+        for _ in 0..30 {
+            let _ = vis.feed(&vec![0.0; 2_048]);
+        }
+        let calibrated = vis.noise_floor.clone();
+        // Feed a partial window and clear it (simulating recording stop -> next start).
+        assert!(vis.feed(&vec![0.0; 512]).is_none());
+        vis.clear_buffer();
+        assert!(vis.buffer.is_empty());
+        assert_eq!(vis.noise_floor, calibrated);
+        // Immediately detects quiet speech without re-calibrating from -40 dB.
+        let samples = tone(2_048, 1_000.0, 48_000.0, 0.02);
+        let peak = vis
+            .feed(&samples)
+            .unwrap()
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        assert!(peak > 0.2, "quiet speech missed after clear_buffer: {peak}");
     }
 }

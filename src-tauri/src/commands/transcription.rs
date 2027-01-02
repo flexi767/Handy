@@ -15,10 +15,15 @@ pub struct ModelLoadStatus {
 
 #[tauri::command]
 #[specta::specta]
-pub fn set_model_unload_timeout(app: AppHandle, timeout: ModelUnloadTimeout) {
+pub fn set_model_unload_timeout(
+    app: AppHandle,
+    transcription_manager: State<Arc<TranscriptionManager>>,
+    timeout: ModelUnloadTimeout,
+) {
     let mut settings = get_settings(&app);
     settings.model_unload_timeout = timeout;
     write_settings(&app, settings);
+    transcription_manager.notify_unload_timeout_changed();
 }
 
 /// The language transcription on `model_id` will use, for the picker.

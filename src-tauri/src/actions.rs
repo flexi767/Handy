@@ -658,6 +658,9 @@ impl ShortcutAction for TranscribeAction {
         // The layout and the speech check must cover the same complete clip.
         let keys = keyboard::snapshot(&settings, selected_model_info.as_ref());
         let batch_only = keys.is_some();
+        if let Some(ref languages) = keys {
+            tm.start_keyboard_lid_probe(languages);
+        }
         *self.keyboard_languages.lock().unwrap() = keys;
         if !batch_only
             && live_decode(expected_model, settings.long_form_chunking) != LiveDecode::None
@@ -818,7 +821,18 @@ impl ShortcutAction for TranscribeAction {
             );
 
             let stop_recording_time = Instant::now();
-            if let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) {
+            // Run blocking extra-buffer sleep + CoreAudio drain off the 2-worker
+            // Tokio async runtime so commands/events/cancels stay responsive.
+            let rm_for_stop = Arc::clone(&rm);
+            let binding_for_stop = binding_id.clone();
+            let stopped_samples = tauri::async_runtime::spawn_blocking(move || {
+                rm_for_stop.stop_recording(&binding_for_stop, cancel_generation)
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(samples) = stopped_samples {
                 // Read now: by the time transcribing ends, another take may
                 // have replaced it.
                 let input_silent = rm.last_input_silent();
@@ -853,38 +867,30 @@ impl ShortcutAction for TranscribeAction {
                         crate::audio_toolkit::save_wav_file(&wav_path, &samples_for_wav)
                     });
 
-                    // Transcribe concurrently with WAV save: the live decode's
-                    // result when it has one (all audio was already fed to it),
-                    // otherwise a batch run of the samples. A cancel is surfaced
-                    // as an error, so it never starts a batch run.
+                    // Run blocking transcription (model-load wait, VAD/LID, worker
+                    // IPC) on the blocking pool so the 2-worker Tokio async runtime
+                    // stays free for UI events, post-processing HTTP, and cancels.
                     let transcription_time = Instant::now();
-                    let mut choices = Vec::new();
-                    let transcription_result =
-                        tm.transcribe_recording(samples, keys.as_deref(), &mut choices);
-
-                    // Await WAV save and verify
-                    let wav_saved = match wav_handle.await {
-                        Ok(Ok(())) => {
-                            match crate::audio_toolkit::verify_wav_file(
-                                &wav_path_for_verify,
-                                sample_count,
-                            ) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    error!("WAV verification failed: {}", e);
-                                    false
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            error!("Failed to save WAV file: {}", e);
-                            false
-                        }
-                        Err(e) => {
-                            error!("WAV save task panicked: {}", e);
-                            false
-                        }
-                    };
+                    let tm_for_run = Arc::clone(&tm);
+                    let keys_for_run = keys.clone();
+                    let (transcription_result, choices) =
+                        match tauri::async_runtime::spawn_blocking(move || {
+                            let mut choices = Vec::new();
+                            let result = tm_for_run.transcribe_recording(
+                                samples,
+                                keys_for_run.as_deref(),
+                                &mut choices,
+                            );
+                            (result, choices)
+                        })
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(e) => (
+                                Err(anyhow::anyhow!("Transcription task panicked: {e}")),
+                                Vec::new(),
+                            ),
+                        };
 
                     if rm.was_cancelled_since(cancel_generation) {
                         debug!("Transcription operation cancelled before output handling");
@@ -892,6 +898,30 @@ impl ShortcutAction for TranscribeAction {
                         set_tray_state(&ah, TrayIconState::Idle);
                         return;
                     }
+
+                    let verify_wav = move |wav_res: tauri::Result<anyhow::Result<()>>,
+                                           path: std::path::PathBuf|
+                          -> bool {
+                        match wav_res {
+                            Ok(Ok(())) => {
+                                match crate::audio_toolkit::verify_wav_file(&path, sample_count) {
+                                    Ok(()) => true,
+                                    Err(e) => {
+                                        error!("WAV verification failed: {}", e);
+                                        false
+                                    }
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                error!("Failed to save WAV file: {}", e);
+                                false
+                            }
+                            Err(e) => {
+                                error!("WAV save task panicked: {}", e);
+                                false
+                            }
+                        }
+                    };
 
                     match transcription_result {
                         Ok(Transcription {
@@ -905,6 +935,8 @@ impl ShortcutAction for TranscribeAction {
                                 })
                                 .await;
                                 let Some(choice) = selected else {
+                                    let wav_saved =
+                                        verify_wav(wav_handle.await, wav_path_for_verify);
                                     if wav_saved && !rm.was_cancelled_since(cancel_generation) {
                                         if let Err(e) = hm.save_entry(
                                             file_name,
@@ -981,19 +1013,32 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let before_hook = keys.as_ref().map(|_| processed.final_text.clone());
-                            // Save to history if WAV was saved
-                            if wav_saved {
-                                if let Err(err) = hm.save_entry(
-                                    file_name,
-                                    transcription,
-                                    post_process,
-                                    processed.post_processed_text.clone(),
-                                    processed.post_process_prompt.clone(),
-                                    language,
-                                ) {
-                                    error!("Failed to save history entry: {}", err);
-                                }
-                            }
+
+                            // Persist history off the stop-to-paste critical path:
+                            // WAV verification + SQLite open/INSERT/retention run
+                            // concurrently with hook & paste.
+                            let hm_for_save = Arc::clone(&hm);
+                            let post_processed_for_save = processed.post_processed_text.clone();
+                            let post_process_prompt_for_save =
+                                processed.post_process_prompt.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let wav_res = wav_handle.await;
+                                let _ = tauri::async_runtime::spawn_blocking(move || {
+                                    if verify_wav(wav_res, wav_path_for_verify) {
+                                        if let Err(err) = hm_for_save.save_entry(
+                                            file_name,
+                                            transcription,
+                                            post_process,
+                                            post_processed_for_save,
+                                            post_process_prompt_for_save,
+                                            language,
+                                        ) {
+                                            error!("Failed to save history entry: {}", err);
+                                        }
+                                    }
+                                })
+                                .await;
+                            });
 
                             // The user's hook only changes what gets pasted;
                             // history above keeps the text as produced.
@@ -1143,6 +1188,7 @@ impl ShortcutAction for TranscribeAction {
                                 .with_detail(err.to_string()),
                             );
                             // Save entry with empty text so user can retry
+                            let wav_saved = verify_wav(wav_handle.await, wav_path_for_verify);
                             if wav_saved {
                                 if let Err(save_err) = hm.save_entry(
                                     file_name,

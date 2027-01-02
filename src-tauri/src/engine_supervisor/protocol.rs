@@ -185,6 +185,16 @@ pub fn encode_message<T: Serialize>(message: &T, pcm: Option<&[f32]>) -> io::Res
     frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
     frame.extend_from_slice(&json);
     frame.extend_from_slice(&((pcm.len() * 4) as u32).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f32` has no padding bytes and on little-endian targets its
+        // in-memory layout is identical to `f32::to_le_bytes`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), std::mem::size_of_val(pcm))
+        };
+        frame.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
     for sample in pcm {
         frame.extend_from_slice(&sample.to_le_bytes());
     }
@@ -218,25 +228,35 @@ pub fn read_message<T: for<'de> Deserialize<'de>>(
     }
     let json = read_section_body(r, len)?;
     let message = serde_json::from_slice(&json).map_err(io::Error::other)?;
-    let pcm_bytes = read_section(r)?;
-    if pcm_bytes.len() % 4 != 0 {
+    let mut pcm_len_bytes = [0u8; 4];
+    r.read_exact(&mut pcm_len_bytes)?;
+    let pcm_byte_len = u32::from_le_bytes(pcm_len_bytes) as usize;
+    check_section_len(pcm_byte_len)?;
+    if !pcm_byte_len.is_multiple_of(4) {
         return Err(io::Error::other(
             "PCM section is not a whole number of f32s",
         ));
     }
-    let pcm = pcm_bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
+    let sample_count = pcm_byte_len / 4;
+    let mut pcm = vec![0.0f32; sample_count];
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `pcm` is an initialized mutable slice of `f32`, which has no
+        // invalid bit patterns, and on little-endian hosts its byte order
+        // matches the wire format directly (eliminates a second full buffer).
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(pcm.as_mut_ptr().cast::<u8>(), pcm_byte_len) };
+        r.read_exact(bytes)?;
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut pcm_bytes = vec![0u8; pcm_byte_len];
+        r.read_exact(&mut pcm_bytes)?;
+        for (dst, chunk) in pcm.iter_mut().zip(pcm_bytes.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*chunk);
+        }
+    }
     Ok(Some((message, pcm)))
-}
-
-fn read_section(r: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut len = [0u8; 4];
-    r.read_exact(&mut len)?;
-    read_section_body(r, len)
 }
 
 fn read_section_body(r: &mut impl Read, len: [u8; 4]) -> io::Result<Vec<u8>> {
@@ -263,6 +283,23 @@ mod tests {
     fn round_trips_message_with_pcm() {
         let mut buf = Vec::new();
         let pcm = [0.0f32, -1.0, 0.5, f32::MIN_POSITIVE];
+        write_message(
+            &mut buf,
+            &Request::Run {
+                options: RunOptions::default(),
+            },
+            Some(&pcm),
+        )
+        .unwrap();
+        let (req, got): (Request, Vec<f32>) = read_message(&mut buf.as_slice()).unwrap().unwrap();
+        assert!(matches!(req, Request::Run { .. }));
+        assert_eq!(got, pcm);
+    }
+
+    #[test]
+    fn round_trips_large_pcm_buffer() {
+        let mut buf = Vec::new();
+        let pcm: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.01).sin()).collect();
         write_message(
             &mut buf,
             &Request::Run {

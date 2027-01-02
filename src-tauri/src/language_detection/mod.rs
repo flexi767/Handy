@@ -124,6 +124,7 @@ impl LanguageDecision {
 }
 
 /// A detector run: `(label, p)` ranked by `p`, over the allowed labels.
+#[derive(Clone, Debug)]
 pub struct Identified {
     pub candidates: Vec<(String, f32)>,
     pub allowed_mass: f32,

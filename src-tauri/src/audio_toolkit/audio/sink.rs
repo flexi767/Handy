@@ -76,6 +76,8 @@ pub struct CapturedAudio {
     pub input_silent: bool,
     /// The detector the recording borrowed, for the next one.
     pub vad: CaptureVad,
+    /// The calibrated visualizer the recording borrowed, for the next one.
+    pub visualizer: AudioVisualiser,
 }
 
 /// One recording's consumer of 16 kHz mono audio from handy-recorder. Runs on
@@ -98,11 +100,25 @@ pub struct CaptureSink {
 const VISUALIZER_WINDOW: usize = 512;
 const VISUALIZER_BUCKETS: usize = 16;
 
+/// Creates the default waveform visualizer for 16 kHz capture.
+pub fn new_capture_visualizer() -> AudioVisualiser {
+    AudioVisualiser::new(
+        constants::WHISPER_SAMPLE_RATE,
+        VISUALIZER_WINDOW,
+        VISUALIZER_BUCKETS,
+        400.0,
+        4000.0,
+    )
+}
+
 impl CaptureSink {
     /// A sink for one recording. Resets the detector and applies the policy's
     /// hangover tail, so no state carries over from the previous recording.
+    /// Reuses `visualizer` so its FFT plan and calibrated noise floor persist
+    /// across recordings on the same microphone.
     pub fn new(
         mut vad: CaptureVad,
+        mut visualizer: AudioVisualiser,
         policy: VadPolicy,
         on_levels: LevelCallback,
         on_audio: AudioFrameCallback,
@@ -113,16 +129,11 @@ impl CaptureSink {
             vad.detector.set_hangover_frames(hangover);
             vad.detector.reset();
         }
+        visualizer.clear_buffer();
         Self {
             vad,
             policy,
-            visualizer: AudioVisualiser::new(
-                constants::WHISPER_SAMPLE_RATE,
-                VISUALIZER_WINDOW,
-                VISUALIZER_BUCKETS,
-                400.0,
-                4000.0,
-            ),
+            visualizer,
             on_levels,
             on_audio,
             ready: Some(ready),
@@ -131,9 +142,10 @@ impl CaptureSink {
         }
     }
 
-    /// The detector, from a sink that never recorded (its start failed).
-    pub fn into_vad(self) -> CaptureVad {
-        self.vad
+    /// The borrowed detector and visualizer, from a sink that never recorded
+    /// (its start failed).
+    pub fn into_parts(self) -> (CaptureVad, AudioVisualiser) {
+        (self.vad, self.visualizer)
     }
 
     /// Hands back the recording and the detector. Logs what VAD still held
@@ -160,6 +172,7 @@ impl CaptureSink {
             // `ready` is spent on the first chunk, so `None` means audio came.
             input_silent: self.ready.is_none() && !self.heard_sound,
             vad: self.vad,
+            visualizer: self.visualizer,
         }
     }
 
@@ -180,8 +193,11 @@ impl Sink for CaptureSink {
 
         // Mono by construction: the recorder mixes down or picks one channel.
         let real = &chunk.samples[..chunk.valid_frames];
-        if let Some(levels) = self.visualizer.feed(real) {
-            (self.on_levels)(levels);
+        // Skip the 512-point FFT completely when the overlay is disabled.
+        if crate::overlay::is_overlay_enabled() {
+            if let Some(levels) = self.visualizer.feed(real) {
+                (self.on_levels)(levels);
+            }
         }
 
         if self.policy == VadPolicy::Disabled {

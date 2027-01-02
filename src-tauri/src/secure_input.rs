@@ -128,8 +128,15 @@ mod imp {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    /// How often the monitor thread polls.
-    const POLL_INTERVAL: Duration = Duration::from_secs(1);
+    /// Active poll cadence while Secure Input is held and counting toward
+    /// `SUSTAIN_THRESHOLD`.
+    const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+    /// Idle poll cadence when Secure Input is off (cuts idle wakeups by 3x
+    /// while still detecting stuck Secure Input within a few seconds).
+    const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+    /// Slow poll cadence when no binding is vulnerable to Secure Input (e.g.
+    /// non-HandyKeys or modifier-only bindings).
+    const IMMUNE_POLL_INTERVAL: Duration = Duration::from_secs(10);
     /// Secure input must be held this long before we treat it as stuck.
     /// Momentary activation (a password field gaining focus) is normal.
     const SUSTAIN_THRESHOLD: Duration = Duration::from_secs(3);
@@ -216,8 +223,10 @@ mod imp {
     /// (an app quit while holding secure input) or point at the wrong
     /// process (often the responsible parent, or `loginwindow`).
     fn lookup_culprit() -> Option<Culprit> {
+        // `kCGSSessionSecureInputPID` lives in `IOConsoleUsers` on the Root
+        // node (~88 KB vs ~11 MB for a full `ioreg -l -w 0` dump).
         let out = Command::new("ioreg")
-            .args(["-l", "-w", "0"])
+            .args(["-n", "Root", "-d", "1", "-w", "0"])
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
@@ -291,6 +300,17 @@ mod imp {
         crate::tray::refresh_tray_icon(app);
     }
 
+    fn has_vulnerable_binding(app: &AppHandle) -> bool {
+        let settings = settings::get_settings(app);
+        if settings.keyboard_implementation != KeyboardImplementation::HandyKeys {
+            return false;
+        }
+        settings
+            .bindings
+            .iter()
+            .any(|(id, binding)| !matches!(plan_fallback_binding(id, binding), ShadowPlan::Immune))
+    }
+
     pub fn start_monitor(app: &AppHandle) {
         let state = app.state::<SecureInputState>();
         if state.monitor_started.swap(true, Ordering::SeqCst) {
@@ -300,8 +320,9 @@ mod imp {
         let app = app.clone();
         std::thread::spawn(move || {
             info!("secure-input monitor started");
+            let mut next_poll = IDLE_POLL_INTERVAL;
             loop {
-                std::thread::sleep(POLL_INTERVAL);
+                std::thread::sleep(next_poll);
                 let state = app.state::<SecureInputState>();
                 let now_enabled = is_enabled();
                 let was_enabled = state.enabled.swap(now_enabled, Ordering::SeqCst);
@@ -335,6 +356,11 @@ mod imp {
                         refresh_tray(&app);
                         emit_status(&app);
                     }
+                    next_poll = if has_vulnerable_binding(&app) {
+                        IDLE_POLL_INTERVAL
+                    } else {
+                        IMMUNE_POLL_INTERVAL
+                    };
                     continue;
                 }
 
@@ -353,7 +379,12 @@ mod imp {
                         );
                         state.sustained.store(true, Ordering::SeqCst);
                         reconcile_fallback(&app);
+                        next_poll = IDLE_POLL_INTERVAL;
+                    } else {
+                        next_poll = ACTIVE_POLL_INTERVAL;
                     }
+                } else {
+                    next_poll = IDLE_POLL_INTERVAL;
                 }
             }
         });

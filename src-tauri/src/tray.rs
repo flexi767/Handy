@@ -356,17 +356,21 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
     let model_loaded = tm.is_model_loaded();
     let models_locked = tm.job_active();
 
-    let mut downloaded_models: Vec<(String, String)> = app
-        .state::<Arc<ModelManager>>()
-        .get_available_models()
-        .into_iter()
-        .filter(|m| m.is_downloaded)
-        .map(|m| (m.id, m.name))
-        .collect();
-    downloaded_models.sort_by(|a, b| a.1.cmp(&b.1));
-    // The busy menu has no language submenu, so skip the detector lookup (a
-    // disk probe) on the dictation path. Going idle rebuilds it fresh.
+    // The busy menu has neither the model submenu nor the language submenu, so
+    // skip cloning/sorting all models and probing the detector on the dictation path.
     let model_manager = app.state::<Arc<ModelManager>>();
+    let downloaded_models: Vec<(String, String)> = if icon_state.is_busy() {
+        Vec::new()
+    } else {
+        let mut models: Vec<(String, String)> = model_manager
+            .get_available_models()
+            .into_iter()
+            .filter(|m| m.is_downloaded)
+            .map(|m| (m.id, m.name))
+            .collect();
+        models.sort_by(|a, b| a.1.cmp(&b.1));
+        models
+    };
     let language = if icon_state.is_busy() {
         None
     } else {
@@ -423,13 +427,12 @@ fn language_menu(
                 (language_identity(&language), false)
             }
         };
-    let active = if cfg!(target_os = "macos")
-        && settings.selected_language == FOLLOW_KEYBOARD_LANGUAGE
-    {
-        FOLLOW_KEYBOARD_LANGUAGE.to_string()
-    } else {
-        status_active
-    };
+    let active =
+        if cfg!(target_os = "macos") && settings.selected_language == FOLLOW_KEYBOARD_LANGUAGE {
+            FOLLOW_KEYBOARD_LANGUAGE.to_string()
+        } else {
+            status_active
+        };
 
     let mut codes: Vec<String> = Vec::new();
     for code in model
@@ -447,9 +450,9 @@ fn language_menu(
         .spoken_languages
         .iter()
         .map(|c| language_identity(c));
-    for code in spoken.chain(
-        (active != "auto" && active != FOLLOW_KEYBOARD_LANGUAGE).then(|| active.clone()),
-    ) {
+    for code in spoken
+        .chain((active != "auto" && active != FOLLOW_KEYBOARD_LANGUAGE).then(|| active.clone()))
+    {
         if codes.contains(&code) && !main.contains(&code) {
             main.push(code);
         }
@@ -1052,7 +1055,10 @@ mod tests {
     #[test]
     fn language_menu_marks_follow_keyboard_active_without_adding_it_to_spoken_list() {
         let menu = language_menu(
-            &settings(crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE, "en de bg"),
+            &settings(
+                crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE,
+                "en de bg",
+            ),
             &model("en de bg fr", true),
             true,
         )

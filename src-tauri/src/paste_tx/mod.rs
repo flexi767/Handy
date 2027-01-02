@@ -156,17 +156,11 @@ pub(crate) fn evaluate(state: &TxState, now: Instant) -> WaitDecision {
     WaitDecision::KeepWaiting
 }
 
-/// Modifier hold for the receipt-sequenced chord, kept at parity with the
-/// legacy path (100ms) for the beta: that hold was added in #165 because real
-/// users' systems dropped chords released too quickly, and the beta should
-/// validate the receipt mechanism without changing a second variable.
-///
-/// Once receipts are proven in the field this becomes a safe tuning knob — a
-/// chord the target never recognizes produces no receipt and is logged ("no
-/// read within timeout") rather than failing silently, so a shorter hold
-/// (measured working at 10ms on a fast machine, cutting visible latency from
-/// ~110ms to ~20ms) can be tried as its own experiment later.
-const CHORD_HOLD_MS: u64 = 100;
+/// Modifier hold for the receipt-sequenced chord. Under reliable paste, a
+/// chord the target drops produces no read receipt and is logged cleanly ("no
+/// read within timeout"), so 20 ms saves ~80 ms of stop-to-paste latency and
+/// main-thread blocking on every dictation compared to the legacy 100 ms hold.
+const CHORD_HOLD_MS: u64 = 20;
 
 /// Sends the platform paste chord for the configured method.
 pub(crate) fn send_chord(

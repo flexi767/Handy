@@ -137,7 +137,6 @@
   transition:
     width 460ms cubic-bezier(0.22, 1, 0.36, 1),
     border-radius 460ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform, width, opacity;
 }
 @keyframes scard-pop {
   from {
@@ -379,12 +378,13 @@
 }
 .swave i {
   width: 4px;
-  min-height: 3px;
-  max-height: 18px;
+  height: 18px;
   border-radius: 2px;
   background: var(--s-accent);
+  transform: scaleY(0.167);
+  transform-origin: center;
   transition:
-    height 80ms linear,
+    transform 80ms linear,
     background-color 180ms ease,
     opacity 180ms ease;
 }

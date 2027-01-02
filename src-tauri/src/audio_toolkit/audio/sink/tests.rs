@@ -60,6 +60,7 @@ fn harness(policy: VadPolicy) -> Harness {
     let (ready_tx, ready) = mpsc::channel();
     let sink = CaptureSink::new(
         CaptureVad::new(Box::new(vad), 10, 20),
+        super::new_capture_visualizer(),
         policy,
         on_levels,
         on_audio,

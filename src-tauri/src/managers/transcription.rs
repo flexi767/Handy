@@ -1,4 +1,5 @@
 use crate::audio_toolkit::chunking;
+use crate::audio_toolkit::vad::SmoothedVad;
 use crate::audio_toolkit::{
     apply_custom_words, detect_output_language, normalize_transcription_output,
     remove_filler_words, OutputLanguageEvidence,
@@ -10,7 +11,7 @@ use crate::engine_supervisor::{
 };
 use crate::language_detection::speech::speech_head;
 use crate::language_detection::{
-    IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
+    Identified, IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
 };
 use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
@@ -18,6 +19,7 @@ use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
 use crate::settings::{
     get_settings, AppSettings, ChineseScript, ModelUnloadTimeout, TranscribeAcceleratorSetting,
+    VadBackend,
 };
 use anyhow::Result;
 use chunked::{ChunkSetup, ChunkedDecode};
@@ -124,6 +126,23 @@ enum StreamCmd {
 
 type StreamFinalizeReply = Result<Option<RunOutcome>, EngineError>;
 
+/// Accumulates the opening `target_samples` of VAD-passed speech while a
+/// batch-only Follow-Keyboard recording is still underway, then fires a single
+/// background ECAPA-TDNN pass so head detection finishes before key release.
+struct LidProbeBuffer {
+    buf: Vec<f32>,
+    target_samples: usize,
+    on_full: Option<Box<dyn FnOnce(Vec<f32>) + Send>>,
+}
+
+/// In-flight or completed speculative head-window LID for the active recording.
+struct ActiveLidProbe {
+    languages: Vec<String>,
+    window: usize,
+    triggered: Arc<AtomicBool>,
+    result: Arc<(Mutex<Option<Option<Identified>>>, Condvar)>,
+}
+
 /// Routes real-time audio frames to the active streaming worker. Shared between
 /// the [`TranscriptionManager`] (opens/closes the route) and the audio recorder's
 /// per-frame callback (feeds frames). The recorder holds an `Arc<StreamRouter>`
@@ -136,6 +155,9 @@ pub struct StreamRouter {
     /// True while a stream is pending or active (channel is open). The audio
     /// callback checks this first to avoid the mutex lock when no stream runs.
     open: Arc<AtomicBool>,
+    /// Optional opening-window capture for speculative background LID.
+    probe: Mutex<Option<LidProbeBuffer>>,
+    probe_open: AtomicBool,
 }
 
 /// One streaming worker's command channel.
@@ -151,7 +173,27 @@ impl StreamRouter {
         Self {
             route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
+            probe: Mutex::new(None),
+            probe_open: AtomicBool::new(false),
         }
+    }
+
+    fn arm_lid_probe(
+        &self,
+        target_samples: usize,
+        on_full: impl FnOnce(Vec<f32>) + Send + 'static,
+    ) {
+        *self.probe.lock().unwrap() = Some(LidProbeBuffer {
+            buf: Vec::with_capacity(target_samples),
+            target_samples,
+            on_full: Some(Box::new(on_full)),
+        });
+        self.probe_open.store(true, Ordering::Release);
+    }
+
+    fn disarm_lid_probe(&self) {
+        self.probe_open.store(false, Ordering::Release);
+        *self.probe.lock().unwrap() = None;
     }
 
     /// Open a fresh command channel for a new streaming session, returning the
@@ -182,14 +224,36 @@ impl StreamRouter {
         *self.route.lock().unwrap() = None;
     }
 
-    /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
-    /// single relaxed atomic load) when no stream is pending.
+    /// Forward a 16 kHz frame to the active streaming worker (or opening-window
+    /// LID probe). Cheap no-op (relaxed atomic loads) when idle.
     pub fn feed(&self, frame: &[f32]) {
-        if !self.open.load(Ordering::Relaxed) {
-            return;
+        if self.open.load(Ordering::Relaxed) {
+            if let Some(route) = self.route.lock().unwrap().as_ref() {
+                let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
+            }
         }
-        if let Some(route) = self.route.lock().unwrap().as_ref() {
-            let _ = route.tx.send(StreamCmd::Feed(frame.to_vec()));
+        if self.probe_open.load(Ordering::Relaxed) {
+            let fire = {
+                let mut guard = self.probe.lock().unwrap();
+                if let Some(probe) = guard.as_mut() {
+                    let need = probe.target_samples.saturating_sub(probe.buf.len());
+                    let take = need.min(frame.len());
+                    probe.buf.extend_from_slice(&frame[..take]);
+                    if probe.buf.len() >= probe.target_samples {
+                        self.probe_open.store(false, Ordering::Release);
+                        let mut finished = guard.take().unwrap();
+                        finished.on_full.take().map(|cb| (cb, finished.buf))
+                    } else {
+                        None
+                    }
+                } else {
+                    self.probe_open.store(false, Ordering::Release);
+                    None
+                }
+            };
+            if let Some((cb, clip)) = fire {
+                cb(clip);
+            }
         }
     }
 
@@ -256,6 +320,7 @@ pub struct TranscriptionManager {
     current_model_id: Arc<Mutex<Option<String>>>,
     last_activity: Arc<AtomicU64>,
     shutdown_signal: Arc<AtomicBool>,
+    watcher_wake: Arc<(Mutex<()>, Condvar)>,
     watcher_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
     is_loading: Arc<Mutex<bool>>,
     loading_condvar: Arc<Condvar>,
@@ -283,6 +348,12 @@ pub struct TranscriptionManager {
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
+    /// Reusable VAD instance for `detection_speech` (files / VAD-disabled
+    /// recordings), avoiding per-dictation Silero GGUF reloads from disk.
+    /// Unloaded alongside `language_detector`.
+    detection_vad: Arc<Mutex<Option<(VadBackend, SmoothedVad)>>>,
+    /// Speculative head-window LID run during a Follow-Keyboard recording.
+    active_lid_probe: Arc<Mutex<Option<ActiveLidProbe>>>,
 }
 
 impl TranscriptionManager {
@@ -294,6 +365,7 @@ impl TranscriptionManager {
             current_model_id: Arc::new(Mutex::new(None)),
             last_activity: Arc::new(AtomicU64::new(Self::now_ms())),
             shutdown_signal: Arc::new(AtomicBool::new(false)),
+            watcher_wake: Arc::new((Mutex::new(()), Condvar::new())),
             watcher_handle: Arc::new(Mutex::new(None)),
             is_loading: Arc::new(Mutex::new(false)),
             loading_condvar: Arc::new(Condvar::new()),
@@ -304,32 +376,40 @@ impl TranscriptionManager {
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
             language_detector: Arc::new(LanguageDetector::default()),
+            detection_vad: Arc::new(Mutex::new(None)),
+            active_lid_probe: Arc::new(Mutex::new(None)),
         };
 
-        // Start the idle watcher
+        // Start the idle watcher. Parks with zero wakeups while no model is
+        // loaded or unload timeout is Never/Immediately; wakes on model load,
+        // timeout setting change, or exact idle deadline.
         {
             let app_handle_cloned = app_handle.clone();
             let manager_cloned = manager.clone();
             let shutdown_signal = manager.shutdown_signal.clone();
+            let watcher_wake = manager.watcher_wake.clone();
             let handle = thread::spawn(move || {
                 debug!("Idle watcher thread started");
+                let (lock, cvar) = &*watcher_wake;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !shutdown_signal.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(10)); // Check every 10 seconds
-
-                    // Check shutdown signal again after sleep
-                    if shutdown_signal.load(Ordering::Relaxed) {
-                        break;
+                    if !manager_cloned.is_model_loaded() {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        continue;
                     }
 
-                    let settings = get_settings(&app_handle_cloned);
-                    let timeout = settings.model_unload_timeout;
+                    let timeout = get_settings(&app_handle_cloned).model_unload_timeout;
 
                     // Skip Immediately — that variant is handled by
                     // maybe_unload_immediately() after each transcription.
                     // Treating it as 0s here would unload the model mid-recording.
-                    if timeout == ModelUnloadTimeout::Immediately {
+                    let Some(limit_seconds) = (timeout != ModelUnloadTimeout::Immediately)
+                        .then(|| timeout.to_seconds())
+                        .flatten()
+                    else {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         continue;
-                    }
+                    };
 
                     // While recording or transcribing a file, keep the idle
                     // timer fresh so the model is never unloaded mid-session.
@@ -338,38 +418,49 @@ impl TranscriptionManager {
                         .is_some_and(|a| a.is_recording());
                     if is_recording || manager_cloned.job_active() {
                         manager_cloned.touch_activity();
+                        let (g, _) = cvar
+                            .wait_timeout(guard, Duration::from_secs(10))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
                         continue;
                     }
 
-                    if let Some(limit_seconds) = timeout.to_seconds() {
-                        let last = manager_cloned.last_activity.load(Ordering::Relaxed);
-                        let now_ms = TranscriptionManager::now_ms();
-                        let idle_ms = now_ms.saturating_sub(last);
-                        let limit_ms = limit_seconds * 1000;
+                    let last = manager_cloned.last_activity.load(Ordering::Relaxed);
+                    let now_ms = TranscriptionManager::now_ms();
+                    let idle_ms = now_ms.saturating_sub(last);
+                    let limit_ms = limit_seconds * 1000;
 
-                        if idle_ms > limit_ms {
-                            // idle -> unload
-                            if manager_cloned.is_model_loaded() {
-                                let unload_start = std::time::Instant::now();
-                                info!(
-                                    "Model idle for {}s (limit: {}s), unloading",
-                                    idle_ms / 1000,
-                                    limit_seconds
-                                );
-                                match manager_cloned.unload_model() {
-                                    Ok(()) => {
-                                        let unload_duration = unload_start.elapsed();
-                                        info!(
-                                            "Model unloaded due to inactivity (took {}ms)",
-                                            unload_duration.as_millis()
-                                        );
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to unload idle model: {}", e);
-                                    }
+                    if idle_ms > limit_ms {
+                        // Drop the condvar lock before calling unload_model
+                        // (which notifies the same condvar).
+                        drop(guard);
+                        if manager_cloned.is_model_loaded() {
+                            let unload_start = std::time::Instant::now();
+                            info!(
+                                "Model idle for {}s (limit: {}s), unloading",
+                                idle_ms / 1000,
+                                limit_seconds
+                            );
+                            match manager_cloned.unload_model() {
+                                Ok(()) => {
+                                    let unload_duration = unload_start.elapsed();
+                                    info!(
+                                        "Model unloaded due to inactivity (took {}ms)",
+                                        unload_duration.as_millis()
+                                    );
+                                }
+                                Err(e) => {
+                                    error!("Failed to unload idle model: {}", e);
                                 }
                             }
                         }
+                        guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        let remaining = Duration::from_millis((limit_ms - idle_ms).max(100));
+                        let (g, _) = cvar
+                            .wait_timeout(guard, remaining)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
                     }
                 }
                 debug!("Idle watcher thread shutting down gracefully");
@@ -378,6 +469,12 @@ impl TranscriptionManager {
         }
 
         Ok(manager)
+    }
+
+    /// Wake the idle watcher (e.g. after loading a model or changing timeout).
+    pub fn notify_unload_timeout_changed(&self) {
+        let (_lock, cvar) = &*self.watcher_wake;
+        cvar.notify_all();
     }
 
     pub fn is_model_loaded(&self) -> bool {
@@ -473,10 +570,14 @@ impl TranscriptionManager {
     fn begin_unload(&self) -> Unloading {
         let unloading = self.engine.unload();
         self.language_detector.unload();
+        if let Ok(mut vad) = self.detection_vad.try_lock() {
+            *vad = None;
+        }
         {
             let mut current_model = self.current_model_id.lock().unwrap();
             *current_model = None;
         }
+        self.notify_unload_timeout_changed();
 
         // Emit unloaded event
         let _ = self.app_handle.emit(
@@ -671,6 +772,7 @@ impl TranscriptionManager {
 
         // Reset idle timer so the watcher doesn't immediately unload a just-loaded model
         self.touch_activity();
+        self.notify_unload_timeout_changed();
 
         // Emit loading completed event
         let _ = self.app_handle.emit(
@@ -957,11 +1059,93 @@ impl TranscriptionManager {
     /// Abandon any live decode without producing text (e.g. on cancel). A
     /// chunk already decoding finishes; audio queued behind it is dropped.
     pub fn cancel_stream(&self) {
+        self.cancel_keyboard_lid_probe();
         if let Some(route) = self.router.take() {
             route.cancelled.store(true, Ordering::Release);
             let _ = route.tx.send(StreamCmd::Cancel);
         }
         self.stream_active.store(false, Ordering::Release);
+    }
+
+    /// Arm a speculative opening-window language detector pass for a batch-only
+    /// Follow-Keyboard recording. As soon as `window` VAD-passed samples arrive
+    /// during recording, ECAPA-TDNN runs on a background thread so head
+    /// detection finishes before key release.
+    pub fn start_keyboard_lid_probe(&self, languages: &[String]) {
+        self.cancel_keyboard_lid_probe();
+        if languages.len() < 2 {
+            return;
+        }
+        let settings = get_settings(&self.app_handle);
+        if !settings.vad_enabled {
+            return;
+        }
+        let (Some(path), Some(detector)) = (
+            self.model_manager.language_detector_path(),
+            crate::catalog::LANGUAGE_DETECTOR.as_ref(),
+        ) else {
+            return;
+        };
+        let labels: Vec<String> = languages
+            .iter()
+            .filter_map(|l| crate::language_detection::policy::detector_label(&detector.labels, l))
+            .collect();
+        if labels.len() != languages.len() {
+            return;
+        }
+        let window = settings.language_detection_window_samples();
+        let triggered = Arc::new(AtomicBool::new(false));
+        let result: Arc<(Mutex<Option<Option<Identified>>>, Condvar)> =
+            Arc::new((Mutex::new(None), Condvar::new()));
+        let probe = ActiveLidProbe {
+            languages: languages.to_vec(),
+            window,
+            triggered: Arc::clone(&triggered),
+            result: Arc::clone(&result),
+        };
+        *self.active_lid_probe.lock().unwrap() = Some(probe);
+
+        let detector_handle = Arc::clone(&self.language_detector);
+        self.router.arm_lid_probe(window, move |clip| {
+            triggered.store(true, Ordering::Release);
+            thread::spawn(move || {
+                let identified = detector_handle
+                    .identify(&path, &clip, &labels)
+                    .map_err(|e| warn!("Speculative keyboard language detection failed: {e}"))
+                    .ok();
+                let (lock, cvar) = &*result;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(identified);
+                cvar.notify_all();
+            });
+        });
+    }
+
+    pub fn cancel_keyboard_lid_probe(&self) {
+        self.router.disarm_lid_probe();
+        *self.active_lid_probe.lock().unwrap() = None;
+    }
+
+    /// Consume the speculative head-window LID result if it was triggered for
+    /// this exact language set and window length.
+    pub(super) fn take_keyboard_lid_probe(
+        &self,
+        languages: &[String],
+        window: usize,
+    ) -> Option<Identified> {
+        self.router.disarm_lid_probe();
+        let probe = self.active_lid_probe.lock().unwrap().take()?;
+        if probe.languages != languages
+            || probe.window != window
+            || !probe.triggered.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let (lock, cvar) = &*probe.result;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.take().flatten()
     }
 
     /// Stop the transcription in progress (a batch run or stream finalize),
@@ -1123,6 +1307,7 @@ impl TranscriptionManager {
                 audio,
                 None,
                 keys.as_deref(),
+                false,
                 &mut Vec::new(),
             )?
             .text)
@@ -1138,7 +1323,8 @@ impl TranscriptionManager {
     ) -> Result<Transcription> {
         let started = Instant::now();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live, keys, choices)
+        let already_vad_filtered = get_settings(&self.app_handle).vad_enabled;
+        self.complete(started, samples, live, keys, already_vad_filtered, choices)
     }
 
     /// The final text of one transcription, from its live result or else a
@@ -1149,6 +1335,7 @@ impl TranscriptionManager {
         audio: Vec<f32>,
         live: Option<RunOutcome>,
         keys: Option<&[String]>,
+        already_vad_filtered: bool,
         choices: &mut Vec<keyboard::Choice>,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
@@ -1162,6 +1349,7 @@ impl TranscriptionManager {
         debug!("Audio vector length: {}", audio_len);
         if audio.is_empty() {
             debug!("Empty audio vector");
+            self.cancel_keyboard_lid_probe();
             self.maybe_unload_immediately("empty audio");
             return Ok(Transcription {
                 text: String::new(),
@@ -1170,7 +1358,9 @@ impl TranscriptionManager {
         }
 
         let outcome = match (keys, live) {
-            (Some(languages), _) => self.keyboard_batch(&audio, languages, choices)?,
+            (Some(languages), _) => {
+                self.keyboard_batch(&audio, languages, already_vad_filtered, choices)?
+            }
             (None, Some(outcome)) => outcome,
             (None, None) => self.decode_batch(audio.clone())?,
         };
@@ -1245,10 +1435,9 @@ impl TranscriptionManager {
         self.transcribe_cpp(mark, batch, audio)
     }
 
-    /// Waits out any model load, then reads what a batch transcription of
-    /// `audio` runs with: the loaded model, the settings, and the language
-    /// resolved for it.
-    fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+    /// Waits out any model load and returns the loaded model info, settings,
+    /// and active model id without computing a language plan or running VAD.
+    pub(super) fn loaded_batch_state(&self) -> Result<(LoadedInfo, AppSettings, String)> {
         {
             let mut is_loading = self.is_loading.lock().unwrap();
             while *is_loading {
@@ -1267,6 +1456,14 @@ impl TranscriptionManager {
         let active_model = self
             .get_current_model()
             .unwrap_or_else(|| settings.selected_model.clone());
+        Ok((info, settings, active_model))
+    }
+
+    /// Waits out any model load, then reads what a batch transcription of
+    /// `audio` runs with: the loaded model, the settings, and the language
+    /// resolved for it.
+    fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
+        let (info, settings, active_model) = self.loaded_batch_state()?;
         // On a very short clip, keyboard-following forces the active layout
         // rather than trusting auto-detection, which is unreliable on so little
         // audio (a one-second "работи" gets guessed as Italian).
@@ -1345,19 +1542,31 @@ impl TranscriptionManager {
 
     /// The first window of speech in `audio`: silence is always cut out by
     /// VAD first, whatever `vad_enabled` says, so the window is all speech.
+    /// Reuses a cached `SmoothedVad` so Silero's GGUF is not reloaded from
+    /// disk on every call.
     fn detection_speech(&self, settings: &AppSettings, audio: &[f32]) -> Vec<f32> {
-        create_smoothed_detector(settings.vad_backend, &self.app_handle)
-            .and_then(|mut vad| {
-                speech_head(
-                    &mut vad,
-                    audio,
-                    settings.language_detection_window_samples(),
-                )
-            })
-            .unwrap_or_else(|e| {
-                warn!("Language detection: VAD failed: {e:#}");
-                Vec::new()
-            })
+        use crate::audio_toolkit::vad::VoiceActivityDetector;
+        let mut guard = self.detection_vad.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_create = guard
+            .as_ref()
+            .is_none_or(|(backend, _)| *backend != settings.vad_backend);
+        if needs_create {
+            match create_smoothed_detector(settings.vad_backend, &self.app_handle) {
+                Ok(vad) => *guard = Some((settings.vad_backend, vad)),
+                Err(e) => {
+                    warn!("Language detection: VAD failed: {e:#}");
+                    return Vec::new();
+                }
+            }
+        }
+        let Some((_, vad)) = guard.as_mut() else {
+            return Vec::new();
+        };
+        vad.reset();
+        speech_head(vad, audio, settings.language_detection_window_samples()).unwrap_or_else(|e| {
+            warn!("Language detection: VAD failed: {e:#}");
+            Vec::new()
+        })
     }
 
     fn transcribe_cpp(
@@ -2678,6 +2887,40 @@ mod tests {
     }
 
     #[test]
+    fn stream_router_lid_probe_fires_once_at_target_and_disarms() {
+        let router = StreamRouter::new();
+        let captured = Arc::new(Mutex::new(Vec::<Vec<f32>>::new()));
+        let captured_cb = Arc::clone(&captured);
+        router.arm_lid_probe(6, move |clip| {
+            captured_cb.lock().unwrap().push(clip);
+        });
+
+        router.feed(&[1.0, 2.0, 3.0]);
+        assert!(captured.lock().unwrap().is_empty());
+
+        router.feed(&[4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]
+        );
+
+        // Subsequent frames must not fire again.
+        router.feed(&[9.0, 10.0, 11.0, 12.0, 13.0, 14.0]);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // Disarming before reaching target prevents firing.
+        let second = Arc::new(Mutex::new(false));
+        let second_cb = Arc::clone(&second);
+        router.arm_lid_probe(10, move |_| {
+            *second_cb.lock().unwrap() = true;
+        });
+        router.feed(&[1.0, 2.0]);
+        router.disarm_lid_probe();
+        router.feed(&[3.0; 20]);
+        assert!(!*second.lock().unwrap());
+    }
+
+    #[test]
     fn model_detected_language_upgrades_unknown_evidence_only() {
         assert_eq!(
             with_model_detected_language(OutputLanguageEvidence::Unknown, Some("en".to_string())),
@@ -2913,8 +3156,9 @@ impl Drop for TranscriptionManager {
             return;
         }
 
-        // Signal the watcher thread to shutdown
+        // Signal the watcher thread to shutdown and wake it immediately.
         self.shutdown_signal.store(true, Ordering::Relaxed);
+        self.notify_unload_timeout_changed();
 
         // Wait for the thread to finish gracefully.
         // Use match instead of unwrap to avoid panicking if the mutex is

@@ -527,11 +527,14 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 }
 
 /// Payload for the `show-overlay` event. `language` is the active keyboard
-/// layout's uppercase code (e.g. `"BG"`), or `None` when unavailable.
+/// layout's uppercase code (e.g. `"BG"`), or `None` when unavailable. `position`
+/// carries the overlay anchor (`"top"` or `"bottom"`) so the webview renders
+/// synchronously without an IPC round-trip to `get_app_settings`.
 #[derive(Clone, Serialize)]
 struct OverlayShowEvent {
     state: String,
     language: Option<String>,
+    position: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     choice: Option<LanguageChoice>,
 }
@@ -670,12 +673,17 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str, choice: Optio
         // safe to call from this (possibly non-main) thread — the underlying
         // TISGetInputSourceProperty aborts the process off the main queue on
         // macOS 26+.
+        let position = match settings::get_settings(app_handle).overlay_position {
+            OverlayPosition::Top => "top",
+            OverlayPosition::Bottom => "bottom",
+        };
         let _ = app_handle.emit_to(
             "recording_overlay",
             "show-overlay",
             OverlayShowEvent {
                 state: state.to_string(),
                 language: crate::keyboard_language::active_language_code(),
+                position,
                 choice,
             },
         );
@@ -863,12 +871,20 @@ static OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 static LAYER_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the recording overlay is currently enabled (cached atomic).
+pub fn is_overlay_enabled() -> bool {
+    OVERLAY_ENABLED.load(Ordering::Relaxed)
+}
+
 /// Update the cached overlay-enabled flag. Called from `lib.rs` at
 /// startup after settings load, and from `change_overlay_style_setting`
 /// whenever the user changes whether the overlay is shown.
 pub fn update_overlay_enabled_cache(enabled: bool) {
     OVERLAY_ENABLED.store(enabled, Ordering::Relaxed);
 }
+
+/// Number of frequency bars rendered by `RecordingOverlay.tsx` (`WAVE_BARS`).
+const OVERLAY_WAVE_BARS: usize = 9;
 
 pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
     // Skip emission when the overlay is disabled. The recording_overlay
@@ -897,16 +913,9 @@ pub fn emit_levels(app_handle: &AppHandle, levels: &[f32]) {
     }
     LAST_MIC_LEVEL_EMIT.store(now, Ordering::Relaxed);
 
-    // Target only the overlay window. In Tauri 2 both `AppHandle::emit`
-    // and `WebviewWindow::emit` broadcast to all webviews; Tauri's
-    // listener filter then skips webviews with no registered listener
-    // for the event, so the settings webview never received `mic-level`.
-    // But the previous dual-call pattern still produced two `eval_script`
-    // calls to the overlay per audio callback (one from each .emit()).
-    // `emit_to` with the overlay's window label produces a single
-    // eval_script call per callback, cutting the per-callback WebKit
-    // dispatch work in half.
-    let _ = app_handle.emit_to("recording_overlay", "mic-level", levels);
+    // Target only the overlay window and send only the 9 bars it renders.
+    let visible = &levels[..levels.len().min(OVERLAY_WAVE_BARS)];
+    let _ = app_handle.emit_to("recording_overlay", "mic-level", visible);
 }
 
 #[cfg(test)]

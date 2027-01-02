@@ -74,7 +74,7 @@ const RecordingOverlay: React.FC = () => {
   // Latched per Live session: once the loading notice has opened the panel, keep
   // it open after the load so it doesn't collapse and reopen when text arrives.
   const [loadNoticeShown, setLoadNoticeShown] = useState(false);
-  const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
+  const barRefs = useRef<(HTMLElement | null)[]>([]);
   const [streamText, setStreamText] = useState<StreamTextEvent>({
     committed: "",
     tentative: "",
@@ -96,7 +96,7 @@ const RecordingOverlay: React.FC = () => {
   const noticeProbeRef = useRef<HTMLSpanElement>(null);
   const fadeTimerRef = useRef<ReturnType<typeof setTimeout>>();
 
-  const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
+  const smoothedLevelsRef = useRef<number[]>(Array(WAVE_BARS).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
   // user is at the bottom; if they scroll up to read history, auto-follow pauses
   // until they scroll back down.
@@ -131,14 +131,14 @@ const RecordingOverlay: React.FC = () => {
         setNotice(event.payload);
       });
 
-      const unlistenShow = await listen("show-overlay", async (event) => {
-        const generation = ++showGeneration.current;
-        // Tolerate an older bare-string
-        // payload during a hot reload.
+      const unlistenShow = await listen("show-overlay", (event) => {
+        ++showGeneration.current;
+        // Tolerate an older bare-string payload during a hot reload.
         const payload = event.payload as
           | {
               state: OverlayState;
               language: string | null;
+              position?: "top" | "bottom";
               choice?: LanguageChoice;
             }
           | OverlayState;
@@ -146,33 +146,24 @@ const RecordingOverlay: React.FC = () => {
           typeof payload === "string" ? payload : payload.state;
         if (typeof payload !== "string") {
           setLanguage(payload.language);
+          if (payload.position === "top" || payload.position === "bottom") {
+            setPosition(payload.position);
+          }
         }
         clearTimeout(fadeTimerRef.current);
         if (!isNoticeState(overlayState)) setNotice(null);
-        // Reset synchronously before settings I/O. A fast microphone can emit
-        // recording-ready while the awaits below are in flight; resetting after
-        // them would overwrite that event and leave the overlay stuck arming.
+        // Reset synchronously before showing so a fast microphone emitting
+        // recording-ready cannot race with async settings I/O.
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
-          smoothedLevelsRef.current = Array(16).fill(0);
-          setLevels(Array(WAVE_BARS).fill(0));
+          smoothedLevelsRef.current = Array(WAVE_BARS).fill(0);
+          for (let i = 0; i < WAVE_BARS; i++) {
+            const bar = barRefs.current[i];
+            if (bar) bar.style.transform = "scaleY(0.167)";
+          }
           setStreamText({ committed: "", tentative: "" });
         }
 
-        await syncLanguageFromSettings();
-        // The Live panel flows downward from a top overlay and upward from a
-        // bottom one; read the placement so the layout can flip to match.
-        try {
-          const settings = await commands.getAppSettings();
-          if (settings.status === "ok") {
-            setPosition(
-              settings.data.overlay_position === "top" ? "top" : "bottom",
-            );
-          }
-        } catch {
-          // Keep the previous/default placement if settings can't be read.
-        }
-        if (generation !== showGeneration.current) return;
         setChoice(
           typeof payload === "string" ? null : (payload.choice ?? null),
         );
@@ -185,6 +176,20 @@ const RecordingOverlay: React.FC = () => {
           setSession((s) => s + 1); // remount the card fresh for this session
         }
         setIsVisible(true);
+      });
+
+      const unlistenSettings = await listen<{
+        setting: string;
+        value: unknown;
+      }>("settings-changed", (event) => {
+        if (event.payload.setting === "app_language") {
+          void syncLanguageFromSettings();
+        } else if (
+          event.payload.setting === "overlay_position" &&
+          (event.payload.value === "top" || event.payload.value === "bottom")
+        ) {
+          setPosition(event.payload.value);
+        }
       });
 
       const unlistenHide = await listen("hide-overlay", () => {
@@ -208,14 +213,22 @@ const RecordingOverlay: React.FC = () => {
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
         const newLevels = event.payload as number[];
-        // Exponential smoothing across the 16 buckets, then take the first N
-        // bars for the shared waveform.
-        const smoothed = smoothedLevelsRef.current.map((prev, i) => {
+        // Exponential smoothing across the visible bars, updating transform
+        // directly via DOM refs (compositor-only, zero React reconciliations).
+        const smoothed = smoothedLevelsRef.current;
+        for (let i = 0; i < WAVE_BARS; i++) {
           const target = newLevels[i] || 0;
-          return prev * 0.7 + target * 0.3;
-        });
-        smoothedLevelsRef.current = smoothed;
-        setLevels(smoothed.slice(0, WAVE_BARS));
+          const next = smoothed[i] * 0.7 + target * 0.3;
+          smoothed[i] = next;
+          const bar = barRefs.current[i];
+          if (bar) {
+            const scale = Math.max(
+              3 / 18,
+              Math.min(1, (3 + Math.pow(next, 0.7) * 15) / 18),
+            );
+            bar.style.transform = `scaleY(${scale.toFixed(3)})`;
+          }
+        }
       });
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
@@ -258,6 +271,7 @@ const RecordingOverlay: React.FC = () => {
       return () => {
         unlistenNotice();
         unlistenShow();
+        unlistenSettings();
         unlistenHide();
         unlistenReady();
         unlistenLevel();
@@ -334,11 +348,11 @@ const RecordingOverlay: React.FC = () => {
   // ---- Shared building blocks (one visual language for every overlay form) ----
   const waveform = (
     <div className={`swave ${captureReady ? "ready" : "arming"}`}>
-      {levels.map((v, i) => (
+      {Array.from({ length: WAVE_BARS }, (_, i) => (
         <i
           key={i}
-          style={{
-            height: `${Math.max(3, Math.min(18, 3 + Math.pow(v, 0.7) * 15))}px`,
+          ref={(el) => {
+            barRefs.current[i] = el;
           }}
         />
       ))}
