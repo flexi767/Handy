@@ -844,8 +844,40 @@ mod bindings_tests {
     }
 }
 
+/// Worker threads for Tauri's async runtime unless `HANDY_ASYNC_WORKERS` sets a count.
+const DEFAULT_ASYNC_WORKERS: usize = 2;
+
+/// Give Tauri a small multi-thread runtime instead of its default one worker per core.
+///
+/// Handy's async work is light: commands, downloads and event plumbing. Transcription runs in
+/// its own worker process and audio on dedicated threads. Tauri's lazily created runtime would
+/// still start a worker for every core (18 on an M5 Max), each idling for the app's lifetime.
+/// `spawn_blocking` keeps its own on-demand pool, so blocking calls are unaffected.
+fn install_async_runtime() {
+    let workers = std::env::var("HANDY_ASYNC_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(DEFAULT_ASYNC_WORKERS);
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("handy-async")
+        .enable_all()
+        .build()
+    {
+        // The runtime must outlive every task, which is the whole process.
+        Ok(runtime) => tauri::async_runtime::set(Box::leak(Box::new(runtime)).handle().clone()),
+        // Tauri falls back to its default runtime; logging is not set up yet.
+        Err(error) => {
+            eprintln!("handy: could not build the async runtime ({error}); using Tauri's default")
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(cli_args: CliArgs) {
+    install_async_runtime();
+
     // Avoid ggml-metal residency-set teardown assertions when a native engine
     // outlives the Tauri shutdown sequence (#1902). This must happen before
     // transcribe-cpp initializes its Metal device. Advanced users can restore
