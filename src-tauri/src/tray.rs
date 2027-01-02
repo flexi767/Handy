@@ -407,13 +407,14 @@ fn language_menu(
     detector_ready: bool,
 ) -> Option<LanguageMenu> {
     use crate::catalog::language_identity;
+    use crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE;
     use crate::language_detection::LanguageStatus;
 
     if !model.supports_language_selection {
         return None;
     }
 
-    let (active, auto_enabled) =
+    let (status_active, auto_enabled) =
         match crate::language_detection::status_for(settings, Some(model), detector_ready) {
             LanguageStatus::Auto => ("auto".to_string(), true),
             LanguageStatus::Selected { language } => (language_identity(&language), true),
@@ -422,6 +423,13 @@ fn language_menu(
                 (language_identity(&language), false)
             }
         };
+    let active = if cfg!(target_os = "macos")
+        && settings.selected_language == FOLLOW_KEYBOARD_LANGUAGE
+    {
+        FOLLOW_KEYBOARD_LANGUAGE.to_string()
+    } else {
+        status_active
+    };
 
     let mut codes: Vec<String> = Vec::new();
     for code in model
@@ -439,7 +447,9 @@ fn language_menu(
         .spoken_languages
         .iter()
         .map(|c| language_identity(c));
-    for code in spoken.chain((active != "auto").then(|| active.clone())) {
+    for code in spoken.chain(
+        (active != "auto" && active != FOLLOW_KEYBOARD_LANGUAGE).then(|| active.clone()),
+    ) {
         if codes.contains(&code) && !main.contains(&code) {
             main.push(code);
         }
@@ -471,6 +481,8 @@ fn language_submenu(
 ) -> tauri::Result<Submenu<tauri::Wry>> {
     let active_label = if menu.active == "auto" {
         strings.auto_language.clone()
+    } else if menu.active == crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE {
+        strings.follow_keyboard_language.clone()
     } else {
         crate::languages::language_name(&menu.active)
     };
@@ -492,6 +504,12 @@ fn language_submenu(
     };
 
     submenu.append(&item("auto", &strings.auto_language, menu.auto_enabled)?)?;
+    #[cfg(target_os = "macos")]
+    submenu.append(&item(
+        crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE,
+        &strings.follow_keyboard_language,
+        true,
+    )?)?;
     if !menu.main.is_empty() {
         submenu.append(&PredefinedMenuItem::separator(app)?)?;
         for (code, name) in &menu.main {
@@ -1028,6 +1046,24 @@ mod tests {
             language_menu(&settings("auto", "en"), &model("en", false), true),
             None
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn language_menu_marks_follow_keyboard_active_without_adding_it_to_spoken_list() {
+        let menu = language_menu(
+            &settings(crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE, "en de bg"),
+            &model("en de bg fr", true),
+            true,
+        )
+        .expect("menu");
+        assert_eq!(
+            menu.active,
+            crate::keyboard_language::FOLLOW_KEYBOARD_LANGUAGE
+        );
+        assert!(menu.auto_enabled);
+        assert_eq!(entries(&menu.main), ["en", "de", "bg"]);
+        assert_eq!(entries(&menu.others), ["fr"]);
     }
 
     fn build_entry(transcription: &str, post_processed: Option<&str>) -> HistoryEntry {

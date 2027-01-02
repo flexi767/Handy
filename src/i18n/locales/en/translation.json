@@ -10,6 +10,7 @@
     "secureInputWarning": "⚠ Shortcuts blocked by Secure Input",
     "language": "Language",
     "autoLanguage": "Auto",
+    "followKeyboardLanguage": "Follow Keyboard Language",
     "otherLanguages": "Other Languages"
   },
   "sidebar": {
